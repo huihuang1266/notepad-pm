@@ -121,6 +121,22 @@ MainWindow::MainWindow(const QStringList& initialFiles, QWidget* parent)
     setupToolbar();
     setupStatusBar();
 
+    // Restore dock layout/widths and previous left sidebar visibility after docks & toolbar exist
+    {
+        QSettings s(QStringLiteral("notepad+-"), QStringLiteral("notepad+-"));
+        const QByteArray state = s.value(QStringLiteral("window/state")).toByteArray();
+        if (!state.isEmpty()) {
+            restoreState(state);
+        }
+        const bool shouldShowSidebar = m_sidebarVisible && !m_workspaceRoot.isEmpty() && QDir(m_workspaceRoot).exists();
+        if (m_sidebarVisible && m_workspaceRoot.isEmpty()) {
+            m_sidebarDock->setVisible(true);
+        } else {
+            m_sidebarDock->setVisible(shouldShowSidebar);
+        }
+        m_actSidebar->setChecked(m_sidebarDock->isVisible());
+    }
+
     qApp->setStyleSheet(appStyleSheet(m_darkMode));
 
     connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget* now) {
@@ -215,6 +231,8 @@ void MainWindow::loadSettings() {
     m_syncScroll = s.value(QStringLiteral("view/syncScroll"), false).toBool();
     m_restoreSession = s.value(QStringLiteral("session/restore"), true).toBool();
     m_autoCheckUpdates = s.value(QStringLiteral("updates/autoCheck"), true).toBool();
+    m_sidebarVisible = s.value(QStringLiteral("sidebar/visible"), false).toBool();
+    m_toolbarIconSize = qBound(14, s.value(QStringLiteral("ui/toolbarIconSize"), 18).toInt(), 28);
     m_tabSize = s.value(QStringLiteral("editor/tabSize"), 4).toInt();
     m_fontSize = s.value(QStringLiteral("editor/fontSize"), 11).toInt();
     m_workspaceRoot = s.value(QStringLiteral("workspace/root")).toString();
@@ -235,11 +253,14 @@ void MainWindow::saveSettings() {
     s.setValue(QStringLiteral("view/syncScroll"), m_syncScroll);
     s.setValue(QStringLiteral("session/restore"), m_restoreSession);
     s.setValue(QStringLiteral("updates/autoCheck"), m_autoCheckUpdates);
+    s.setValue(QStringLiteral("sidebar/visible"), m_sidebarDock ? m_sidebarDock->isVisible() : m_sidebarVisible);
+    s.setValue(QStringLiteral("ui/toolbarIconSize"), m_toolbarIconSize);
     s.setValue(QStringLiteral("editor/tabSize"), m_tabSize);
     s.setValue(QStringLiteral("editor/fontSize"), m_fontSize);
     s.setValue(QStringLiteral("workspace/root"), m_workspaceRoot);
     s.setValue(QStringLiteral("history/recentFiles"), m_recentFiles);
     s.setValue(QStringLiteral("window/geometry"), saveGeometry());
+    s.setValue(QStringLiteral("window/state"), saveState());
 }
 
 void MainWindow::addRecentFile(const QString& path) {
@@ -594,20 +615,63 @@ void MainWindow::exportSessionDialog() {
 
 void MainWindow::setupSidebar() {
     m_sidebarDock = new QDockWidget(QStringLiteral("文件夹作为工作区"), this);
+    m_sidebarDock->setObjectName(QStringLiteral("WorkspaceSidebarDock"));
     m_sidebarDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+
+    auto* container = new QWidget(m_sidebarDock);
+    auto* layout = new QVBoxLayout(container);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    // Compact sidebar mini-toolbar
+    auto* sbBar = new QToolBar(container);
+    sbBar->setIconSize(QSize(15, 15));
+    sbBar->setMovable(false);
+    sbBar->setFloatable(false);
+
+    m_sbActOpenFolder = sbBar->addAction(QStringLiteral("打开文件夹"), this, &MainWindow::openFolderDialog);
+    m_sbActOpenFolder->setToolTip(QStringLiteral("打开文件夹作为工作区"));
+
+    m_sbActRefresh = sbBar->addAction(QStringLiteral("刷新"), this, [this]() {
+        if (!m_workspaceRoot.isEmpty() && QDir(m_workspaceRoot).exists()) {
+            m_fsModel->setRootPath(QString());
+            m_fsModel->setRootPath(m_workspaceRoot);
+            m_treeView->setRootIndex(m_fsModel->index(m_workspaceRoot));
+        }
+    });
+    m_sbActRefresh->setToolTip(QStringLiteral("刷新目录树"));
+
+    m_sbActCollapse = sbBar->addAction(QStringLiteral("全部折叠"), this, [this]() {
+        if (m_treeView) m_treeView->collapseAll();
+    });
+    m_sbActCollapse->setToolTip(QStringLiteral("折叠所有文件夹"));
+
+    m_sbActLocate = sbBar->addAction(QStringLiteral("定位当前文件"), this, [this]() {
+        auto* ed = currentEditor();
+        if (!ed || ed->filePath().isEmpty() || !m_fsModel || !m_treeView) return;
+        const QModelIndex idx = m_fsModel->index(ed->filePath());
+        if (idx.isValid()) {
+            m_treeView->scrollTo(idx);
+            m_treeView->setCurrentIndex(idx);
+        }
+    });
+    m_sbActLocate->setToolTip(QStringLiteral("在工作区树中定位当前文件"));
+    layout->addWidget(sbBar);
 
     m_fsModel = new QFileSystemModel(this);
     m_fsModel->setFilter(QDir::AllEntries | QDir::NoDotAndDotDot);
 
-    m_treeView = new QTreeView(m_sidebarDock);
+    m_treeView = new QTreeView(container);
     m_treeView->setModel(m_fsModel);
     m_treeView->setHeaderHidden(true);
     for (int col = 1; col < 4; ++col) {
         m_treeView->hideColumn(col);
     }
-    m_sidebarDock->setWidget(m_treeView);
+    layout->addWidget(m_treeView, 1);
+
+    m_sidebarDock->setWidget(container);
     addDockWidget(Qt::LeftDockWidgetArea, m_sidebarDock);
-    m_sidebarDock->setVisible(false);
+    m_sidebarDock->setVisible(m_sidebarVisible);
 
     if (!m_workspaceRoot.isEmpty() && QDir(m_workspaceRoot).exists()) {
         m_fsModel->setRootPath(m_workspaceRoot);
@@ -623,6 +687,7 @@ void MainWindow::setupSidebar() {
 
 void MainWindow::setupSearchDock() {
     m_searchDock = new QDockWidget(QStringLiteral("搜索结果"), this);
+    m_searchDock->setObjectName(QStringLiteral("SearchResultsDock"));
     m_searchDock->setAllowedAreas(Qt::BottomDockWidgetArea | Qt::TopDockWidgetArea);
 
     auto* container = new QWidget(m_searchDock);
@@ -668,10 +733,10 @@ void MainWindow::setupMenus() {
     m_fileMenu = menuBar()->addMenu(QStringLiteral("文件(&F)"));
     m_actNew = m_fileMenu->addAction(QStringLiteral("新建(&N)"), QKeySequence::New, this, [this]() { newTab(false, activePane()); });
     m_actOpen = m_fileMenu->addAction(QStringLiteral("打开(&O)..."), QKeySequence::Open, this, &MainWindow::openFilesDialog);
-    m_fileMenu->addAction(QStringLiteral("打开所在文件夹"), this, [this]() {
+    m_actOpenFolder = m_fileMenu->addAction(QStringLiteral("打开所在文件夹"), this, [this]() {
         if (auto* ed = currentEditor(); ed && !ed->filePath().isEmpty()) revealFolder(ed->filePath());
     });
-    m_fileMenu->addAction(QStringLiteral("使用默认程序打开"), this, [this]() {
+    m_actExternalOpen = m_fileMenu->addAction(QStringLiteral("使用默认程序打开"), this, [this]() {
         if (auto* ed = currentEditor(); ed && !ed->filePath().isEmpty()) openWithDefaultApp(ed->filePath());
     });
     m_actWorkspace = m_fileMenu->addAction(QStringLiteral("打开文件夹作为工作区..."), this, &MainWindow::openFolderDialog);
@@ -680,8 +745,8 @@ void MainWindow::setupMenus() {
     });
     m_fileMenu->addSeparator();
     m_actSave = m_fileMenu->addAction(QStringLiteral("保存(&S)"), QKeySequence::Save, this, &MainWindow::saveCurrentTab);
-    m_fileMenu->addAction(QStringLiteral("另存为(&A)..."), QKeySequence(QStringLiteral("Ctrl+Alt+S")), this, &MainWindow::saveCurrentTabAs);
-    m_fileMenu->addAction(QStringLiteral("拷贝另存为(&Y)..."), this, [this]() { saveCopyAs(currentEditor()); });
+    m_actSaveAs = m_fileMenu->addAction(QStringLiteral("另存为(&A)..."), QKeySequence(QStringLiteral("Ctrl+Alt+S")), this, &MainWindow::saveCurrentTabAs);
+    m_actSaveCopy = m_fileMenu->addAction(QStringLiteral("拷贝另存为(&Y)..."), this, [this]() { saveCopyAs(currentEditor()); });
     m_actSaveAll = m_fileMenu->addAction(QStringLiteral("全部保存(&E)"), QKeySequence(QStringLiteral("Ctrl+Shift+S")), this, &MainWindow::saveAllTabs);
     m_actRename = m_fileMenu->addAction(QStringLiteral("重命名(&R)..."), this, [this]() { renameEditor(currentEditor()); });
     m_fileMenu->addSeparator();
@@ -689,20 +754,20 @@ void MainWindow::setupMenus() {
         QTabWidget* p = activePane();
         closeTabInPane(p, p->currentIndex());
     });
-    m_fileMenu->addAction(QStringLiteral("全部关闭(&E)"), QKeySequence(QStringLiteral("Ctrl+Shift+W")), this, &MainWindow::closeAllTabs);
+    m_actCloseAll = m_fileMenu->addAction(QStringLiteral("全部关闭(&E)"), QKeySequence(QStringLiteral("Ctrl+Shift+W")), this, &MainWindow::closeAllTabs);
     QMenu* closeMultiMenu = m_fileMenu->addMenu(QStringLiteral("关闭多个文档(&M)"));
     connect(closeMultiMenu, &QMenu::aboutToShow, this, [this, closeMultiMenu]() {
         closeMultiMenu->clear();
         QTabWidget* p = activePane();
         populateCloseMultipleMenu(closeMultiMenu, p, p->currentIndex());
     });
-    m_fileMenu->addAction(QStringLiteral("从磁盘删除(&B)"), this, [this]() {
+    m_actTrash = m_fileMenu->addAction(QStringLiteral("从磁盘删除(&B)"), this, [this]() {
         QTabWidget* p = activePane();
         moveFileToTrash(p, p->currentIndex());
     });
     m_fileMenu->addSeparator();
-    m_fileMenu->addAction(QStringLiteral("读取会话(&I)..."), this, &MainWindow::importSessionDialog);
-    m_fileMenu->addAction(QStringLiteral("保存会话(&I)..."), this, &MainWindow::exportSessionDialog);
+    m_actSessionImport = m_fileMenu->addAction(QStringLiteral("读取会话(&I)..."), this, &MainWindow::importSessionDialog);
+    m_actSessionExport = m_fileMenu->addAction(QStringLiteral("保存会话(&U)..."), this, &MainWindow::exportSessionDialog);
     m_fileMenu->addSeparator();
     m_actPrint = m_fileMenu->addAction(QStringLiteral("打印(&P)..."), QKeySequence::Print, this, [this]() { printEditor(currentEditor()); });
     m_fileMenu->addSeparator();
@@ -721,7 +786,7 @@ void MainWindow::setupMenus() {
         rebuildRecentFilesMenu();
     });
     m_fileMenu->addSeparator();
-    m_fileMenu->addAction(QStringLiteral("退出(&X)"), QKeySequence::Quit, this, &QWidget::close);
+    m_actExit = m_fileMenu->addAction(QStringLiteral("退出(&X)"), QKeySequence::Quit, this, &QWidget::close);
     rebuildRecentFilesMenu();
 
     // 编辑
@@ -729,25 +794,25 @@ void MainWindow::setupMenus() {
     m_actUndo = editMenu->addAction(QStringLiteral("撤销(&U)"), QKeySequence::Undo, this, [this]() { if (auto* e = currentEditor()) e->undo(); });
     m_actRedo = editMenu->addAction(QStringLiteral("重做(&R)"), QKeySequence::Redo, this, [this]() { if (auto* e = currentEditor()) e->redo(); });
     editMenu->addSeparator();
-    editMenu->addAction(QStringLiteral("剪切(&T)"), QKeySequence::Cut, this, [this]() { if (auto* e = currentEditor()) e->cut(); });
-    editMenu->addAction(QStringLiteral("复制(&C)"), QKeySequence::Copy, this, [this]() { if (auto* e = currentEditor()) e->copy(); });
-    editMenu->addAction(QStringLiteral("粘贴(&P)"), QKeySequence::Paste, this, [this]() { if (auto* e = currentEditor()) e->paste(); });
-    editMenu->addAction(QStringLiteral("全选(&A)"), QKeySequence::SelectAll, this, [this]() { if (auto* e = currentEditor()) e->selectAll(); });
+    m_actCut = editMenu->addAction(QStringLiteral("剪切(&T)"), QKeySequence::Cut, this, [this]() { if (auto* e = currentEditor()) e->cut(); });
+    m_actCopy = editMenu->addAction(QStringLiteral("复制(&C)"), QKeySequence::Copy, this, [this]() { if (auto* e = currentEditor()) e->copy(); });
+    m_actPaste = editMenu->addAction(QStringLiteral("粘贴(&P)"), QKeySequence::Paste, this, [this]() { if (auto* e = currentEditor()) e->paste(); });
+    m_actSelectAll = editMenu->addAction(QStringLiteral("全选(&A)"), QKeySequence::SelectAll, this, [this]() { if (auto* e = currentEditor()) e->selectAll(); });
     editMenu->addSeparator();
-    editMenu->addAction(QStringLiteral("复制当前行"), QKeySequence(QStringLiteral("Ctrl+D")), this, [this]() {
+    m_actDupLine = editMenu->addAction(QStringLiteral("复制当前行"), QKeySequence(QStringLiteral("Ctrl+D")), this, [this]() {
         if (auto* e = currentEditor()) e->duplicateCurrentLine();
     });
-    editMenu->addAction(QStringLiteral("删除当前行"), QKeySequence(QStringLiteral("Ctrl+Shift+K")), this, [this]() {
+    m_actDelLine = editMenu->addAction(QStringLiteral("删除当前行"), QKeySequence(QStringLiteral("Ctrl+Shift+K")), this, [this]() {
         if (auto* e = currentEditor()) e->deleteCurrentLine();
     });
     QMenu* lineOpsMenu = editMenu->addMenu(QStringLiteral("行操作"));
-    lineOpsMenu->addAction(QStringLiteral("升序排列行"), this, [this]() { if (auto* e = currentEditor()) e->sortLines(true); });
-    lineOpsMenu->addAction(QStringLiteral("降序排列行"), this, [this]() { if (auto* e = currentEditor()) e->sortLines(false); });
-    lineOpsMenu->addAction(QStringLiteral("移除重复行"), this, [this]() { if (auto* e = currentEditor()) e->removeDuplicateLines(); });
-    lineOpsMenu->addAction(QStringLiteral("移除行尾空格"), this, [this]() { if (auto* e = currentEditor()) e->trimTrailingWhitespace(); });
+    m_actSortAsc = lineOpsMenu->addAction(QStringLiteral("升序排列行"), this, [this]() { if (auto* e = currentEditor()) e->sortLines(true); });
+    m_actSortDesc = lineOpsMenu->addAction(QStringLiteral("降序排列行"), this, [this]() { if (auto* e = currentEditor()) e->sortLines(false); });
+    m_actRemoveDupes = lineOpsMenu->addAction(QStringLiteral("移除重复行"), this, [this]() { if (auto* e = currentEditor()) e->removeDuplicateLines(); });
+    m_actTrimSpace = lineOpsMenu->addAction(QStringLiteral("移除行尾空格"), this, [this]() { if (auto* e = currentEditor()) e->trimTrailingWhitespace(); });
     editMenu->addSeparator();
-    editMenu->addAction(QStringLiteral("转为大写"), this, [this]() { if (auto* e = currentEditor()) e->transformSelectionCase(true); });
-    editMenu->addAction(QStringLiteral("转为小写"), this, [this]() { if (auto* e = currentEditor()) e->transformSelectionCase(false); });
+    m_actUpper = editMenu->addAction(QStringLiteral("转为大写"), this, [this]() { if (auto* e = currentEditor()) e->transformSelectionCase(true); });
+    m_actLower = editMenu->addAction(QStringLiteral("转为小写"), this, [this]() { if (auto* e = currentEditor()) e->transformSelectionCase(false); });
     editMenu->addSeparator();
     QMenu* eolMenu = editMenu->addMenu(QStringLiteral("文档格式转换"));
     for (const EolType eol : {EolType::CRLF, EolType::LF, EolType::CR}) {
@@ -763,7 +828,7 @@ void MainWindow::setupMenus() {
     QMenu* searchMenu = menuBar()->addMenu(QStringLiteral("搜索(&S)"));
     m_actFind = searchMenu->addAction(QStringLiteral("查找(&F)..."), QKeySequence::Find, this, [this]() { openFindDialog(0); });
     m_actReplace = searchMenu->addAction(QStringLiteral("替换(&R)..."), QKeySequence::Replace, this, [this]() { openFindDialog(1); });
-    searchMenu->addAction(QStringLiteral("在所有打开文件中查找..."), QKeySequence(QStringLiteral("Ctrl+Shift+F")), this, [this]() {
+    m_actFindAllOpen = searchMenu->addAction(QStringLiteral("在所有打开文件中查找..."), QKeySequence(QStringLiteral("Ctrl+Shift+F")), this, [this]() {
         if (auto* ed = currentEditor()) {
             const QString sel = ed->textCursor().selectedText();
             if (!sel.isEmpty() && !sel.contains(QChar::ParagraphSeparator) && !sel.contains(QLatin1Char('\n'))) {
@@ -776,14 +841,14 @@ void MainWindow::setupMenus() {
         openFindDialog(0);
     });
     searchMenu->addSeparator();
-    searchMenu->addAction(QStringLiteral("查找下一个"), QKeySequence(Qt::Key_F3), this, [this]() {
+    m_actFindNext = searchMenu->addAction(QStringLiteral("查找下一个"), QKeySequence(Qt::Key_F3), this, [this]() {
         handleFindNext(m_findDialog->options());
     });
-    searchMenu->addAction(QStringLiteral("查找上一个"), QKeySequence(QStringLiteral("Shift+F3")), this, [this]() {
+    m_actFindPrev = searchMenu->addAction(QStringLiteral("查找上一个"), QKeySequence(QStringLiteral("Shift+F3")), this, [this]() {
         handleFindPrev(m_findDialog->options());
     });
     searchMenu->addSeparator();
-    searchMenu->addAction(QStringLiteral("跳转到行(&G)..."), QKeySequence(QStringLiteral("Ctrl+G")), this, &MainWindow::goToLineDialog);
+    m_actGoToLine = searchMenu->addAction(QStringLiteral("跳转到行(&G)..."), QKeySequence(QStringLiteral("Ctrl+G")), this, &MainWindow::goToLineDialog);
 
     // 视图
     QMenu* viewMenu = menuBar()->addMenu(QStringLiteral("视图(&V)"));
@@ -798,8 +863,18 @@ void MainWindow::setupMenus() {
     connect(m_actSyncScroll, &QAction::toggled, this, [this](bool checked) { m_syncScroll = checked; });
 
     m_actCompare = viewMenu->addAction(QStringLiteral("对比当前双视图差异"), this, &MainWindow::compareDualViews);
-    viewMenu->addAction(QStringLiteral("清除差异高亮"), this, &MainWindow::clearAllDiffHighlights);
+    m_actClearDiff = viewMenu->addAction(QStringLiteral("清除差异高亮"), this, &MainWindow::clearAllDiffHighlights);
     viewMenu->addSeparator();
+
+    m_actReadOnlyBtn = viewMenu->addAction(QStringLiteral("只读锁定（当前标签）"));
+    m_actReadOnlyBtn->setCheckable(true);
+    connect(m_actReadOnlyBtn, &QAction::toggled, this, [this](bool checked) {
+        if (auto* ed = currentEditor()) {
+            ed->setReadOnly(checked);
+            updateTabAppearance(ed);
+            updateUiForCurrentTab();
+        }
+    });
 
     m_actWordWrap = viewMenu->addAction(QStringLiteral("自动换行"));
     m_actWordWrap->setCheckable(true);
@@ -828,7 +903,7 @@ void MainWindow::setupMenus() {
     viewMenu->addSeparator();
     m_actSidebar = viewMenu->addAction(QStringLiteral("文件夹作为工作区面板"));
     m_actSidebar->setCheckable(true);
-    m_actSidebar->setChecked(false);
+    m_actSidebar->setChecked(m_sidebarDock->isVisible());
     connect(m_actSidebar, &QAction::toggled, m_sidebarDock, &QDockWidget::setVisible);
     connect(m_sidebarDock, &QDockWidget::visibilityChanged, m_actSidebar, &QAction::setChecked);
 
@@ -839,15 +914,15 @@ void MainWindow::setupMenus() {
     connect(m_searchDock, &QDockWidget::visibilityChanged, m_actSearchDock, &QAction::setChecked);
 
     viewMenu->addSeparator();
-    viewMenu->addAction(QStringLiteral("放大"), QKeySequence::ZoomIn, this, [this]() {
+    m_actZoomIn = viewMenu->addAction(QStringLiteral("放大"), QKeySequence::ZoomIn, this, [this]() {
         m_fontSize = qMin(32, m_fontSize + 1);
         applySettingsToAllEditors();
     });
-    viewMenu->addAction(QStringLiteral("缩小"), QKeySequence::ZoomOut, this, [this]() {
+    m_actZoomOut = viewMenu->addAction(QStringLiteral("缩小"), QKeySequence::ZoomOut, this, [this]() {
         m_fontSize = qMax(7, m_fontSize - 1);
         applySettingsToAllEditors();
     });
-    viewMenu->addAction(QStringLiteral("重置缩放"), QKeySequence(QStringLiteral("Ctrl+0")), this, [this]() {
+    m_actZoomReset = viewMenu->addAction(QStringLiteral("重置缩放"), QKeySequence(QStringLiteral("Ctrl+0")), this, [this]() {
         m_fontSize = 11;
         applySettingsToAllEditors();
     });
@@ -951,6 +1026,24 @@ void MainWindow::setupMenus() {
         applySettingsToAllEditors();
     });
     settingsMenu->addSeparator();
+    QMenu* iconSizeMenu = settingsMenu->addMenu(QStringLiteral("工具栏图标大小"));
+    auto* iconGroup = new QActionGroup(this);
+    const QList<QPair<QString, int>> iconSizes = {
+        {QStringLiteral("小 (16 px)"), 16},
+        {QStringLiteral("中 (18 px)"), 18},
+        {QStringLiteral("大 (22 px)"), 22},
+    };
+    for (const auto& entry : iconSizes) {
+        QAction* act = iconSizeMenu->addAction(entry.first);
+        act->setCheckable(true);
+        act->setChecked(m_toolbarIconSize == entry.second);
+        iconGroup->addAction(act);
+        connect(act, &QAction::triggered, this, [this, sz = entry.second]() {
+            m_toolbarIconSize = sz;
+            if (m_mainToolbar) m_mainToolbar->setIconSize(QSize(sz, sz));
+        });
+    }
+    settingsMenu->addSeparator();
     m_actRestoreSession = settingsMenu->addAction(QStringLiteral("启动时恢复上次会话"));
     m_actRestoreSession->setCheckable(true);
     m_actRestoreSession->setChecked(m_restoreSession);
@@ -962,9 +1055,9 @@ void MainWindow::setupMenus() {
 
     // 帮助
     QMenu* helpMenu = menuBar()->addMenu(QStringLiteral("帮助(&H)"));
-    helpMenu->addAction(QStringLiteral("检查更新..."), this, [this]() { m_updater->checkForUpdates(false); });
+    m_actCheckUpdates = helpMenu->addAction(QStringLiteral("检查更新..."), this, [this]() { m_updater->checkForUpdates(false); });
     helpMenu->addSeparator();
-    helpMenu->addAction(QStringLiteral("关于 notepad+-"), this, [this]() {
+    m_actAbout = helpMenu->addAction(QStringLiteral("关于 notepad+-"), this, [this]() {
         QMessageBox::about(
             this,
             QStringLiteral("关于 notepad+-"),
@@ -984,73 +1077,147 @@ void MainWindow::setupMenus() {
 }
 
 void MainWindow::setupToolbar() {
-    QToolBar* tb = addToolBar(QStringLiteral("主工具栏"));
-    tb->setMovable(false);
-    tb->setToolButtonStyle(Qt::ToolButtonIconOnly);
-    tb->setIconSize(QSize(18, 18));
+    m_mainToolbar = addToolBar(QStringLiteral("主工具栏"));
+    m_mainToolbar->setObjectName(QStringLiteral("MainToolBar"));
+    m_mainToolbar->setMovable(false);
+    m_mainToolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    m_mainToolbar->setIconSize(QSize(m_toolbarIconSize, m_toolbarIconSize));
 
     m_actNew->setToolTip(QStringLiteral("新建 (Ctrl+N)"));
     m_actOpen->setToolTip(QStringLiteral("打开文件 (Ctrl+O)"));
+    m_actSidebar->setToolTip(QStringLiteral("展开 / 收起工作区侧边栏"));
     m_actWorkspace->setToolTip(QStringLiteral("打开文件夹作为工作区"));
     m_actSave->setToolTip(QStringLiteral("保存 (Ctrl+S)"));
     m_actSaveAll->setToolTip(QStringLiteral("全部保存 (Ctrl+Shift+S)"));
+    m_actReload->setToolTip(QStringLiteral("重新读取文件 (Ctrl+R)"));
     m_actPrint->setToolTip(QStringLiteral("打印 (Ctrl+P)"));
     m_actClose->setToolTip(QStringLiteral("关闭当前标签 (Ctrl+W)"));
+    m_actReopenClosed->setToolTip(QStringLiteral("恢复最近关闭的文件 (Ctrl+Shift+T)"));
     m_actUndo->setToolTip(QStringLiteral("撤销 (Ctrl+Z)"));
     m_actRedo->setToolTip(QStringLiteral("重做 (Ctrl+Y)"));
+    m_actCut->setToolTip(QStringLiteral("剪切 (Ctrl+X)"));
+    m_actCopy->setToolTip(QStringLiteral("复制 (Ctrl+C)"));
+    m_actPaste->setToolTip(QStringLiteral("粘贴 (Ctrl+V)"));
     m_actFind->setToolTip(QStringLiteral("查找 (Ctrl+F)"));
+    m_actFindAllOpen->setToolTip(QStringLiteral("在所有打开文件中查找 (Ctrl+Shift+F)"));
     m_actReplace->setToolTip(QStringLiteral("替换 (Ctrl+H)"));
     m_actDualView->setToolTip(QStringLiteral("双视图分屏"));
     m_actSyncScroll->setToolTip(QStringLiteral("双视图同步滚动"));
     m_actCompare->setToolTip(QStringLiteral("对比当前双视图差异"));
+    m_actReadOnlyBtn->setToolTip(QStringLiteral("切换当前标签只读锁定 (RO)"));
     m_actWordWrap->setToolTip(QStringLiteral("自动换行"));
     m_actWhitespace->setToolTip(QStringLiteral("显示空格与制表符"));
+    m_actZoomIn->setToolTip(QStringLiteral("放大 (Ctrl+=)"));
+    m_actZoomOut->setToolTip(QStringLiteral("缩小 (Ctrl+-)"));
     m_actDarkMode->setToolTip(QStringLiteral("切换浅色 / 深色模式"));
 
-    tb->addAction(m_actNew);
-    tb->addAction(m_actOpen);
-    tb->addAction(m_actWorkspace);
-    tb->addAction(m_actSave);
-    tb->addAction(m_actSaveAll);
-    tb->addAction(m_actPrint);
-    tb->addAction(m_actClose);
-    tb->addSeparator();
-    tb->addAction(m_actUndo);
-    tb->addAction(m_actRedo);
-    tb->addSeparator();
-    tb->addAction(m_actFind);
-    tb->addAction(m_actReplace);
-    tb->addSeparator();
-    tb->addAction(m_actDualView);
-    tb->addAction(m_actSyncScroll);
-    tb->addAction(m_actCompare);
-    tb->addSeparator();
-    tb->addAction(m_actWordWrap);
-    tb->addAction(m_actWhitespace);
-    tb->addAction(m_actDarkMode);
+    m_mainToolbar->addAction(m_actNew);
+    m_mainToolbar->addAction(m_actOpen);
+    m_mainToolbar->addAction(m_actSidebar);
+    m_mainToolbar->addAction(m_actWorkspace);
+    m_mainToolbar->addSeparator();
+    m_mainToolbar->addAction(m_actSave);
+    m_mainToolbar->addAction(m_actSaveAll);
+    m_mainToolbar->addAction(m_actReload);
+    m_mainToolbar->addAction(m_actPrint);
+    m_mainToolbar->addAction(m_actClose);
+    m_mainToolbar->addAction(m_actReopenClosed);
+    m_mainToolbar->addSeparator();
+    m_mainToolbar->addAction(m_actUndo);
+    m_mainToolbar->addAction(m_actRedo);
+    m_mainToolbar->addAction(m_actCut);
+    m_mainToolbar->addAction(m_actCopy);
+    m_mainToolbar->addAction(m_actPaste);
+    m_mainToolbar->addSeparator();
+    m_mainToolbar->addAction(m_actFind);
+    m_mainToolbar->addAction(m_actFindAllOpen);
+    m_mainToolbar->addAction(m_actReplace);
+    m_mainToolbar->addSeparator();
+    m_mainToolbar->addAction(m_actDualView);
+    m_mainToolbar->addAction(m_actSyncScroll);
+    m_mainToolbar->addAction(m_actCompare);
+    m_mainToolbar->addSeparator();
+    m_mainToolbar->addAction(m_actReadOnlyBtn);
+    m_mainToolbar->addAction(m_actWordWrap);
+    m_mainToolbar->addAction(m_actWhitespace);
+    m_mainToolbar->addAction(m_actZoomIn);
+    m_mainToolbar->addAction(m_actZoomOut);
+    m_mainToolbar->addAction(m_actDarkMode);
 
     refreshToolbarIcons();
 }
 
 void MainWindow::refreshToolbarIcons() {
+    // File & Session
     m_actNew->setIcon(toolIcon(ToolIcon::NewFile, m_darkMode));
     m_actOpen->setIcon(toolIcon(ToolIcon::OpenFile, m_darkMode));
+    m_actOpenFolder->setIcon(toolIcon(ToolIcon::OpenFolder, m_darkMode));
+    m_actExternalOpen->setIcon(toolIcon(ToolIcon::ExternalOpen, m_darkMode));
     m_actWorkspace->setIcon(toolIcon(ToolIcon::Workspace, m_darkMode));
+    m_actReload->setIcon(toolIcon(ToolIcon::Reload, m_darkMode));
     m_actSave->setIcon(toolIcon(ToolIcon::Save, m_darkMode));
+    m_actSaveAs->setIcon(toolIcon(ToolIcon::SaveAs, m_darkMode));
+    m_actSaveCopy->setIcon(toolIcon(ToolIcon::SaveCopy, m_darkMode));
     m_actSaveAll->setIcon(toolIcon(ToolIcon::SaveAll, m_darkMode));
     m_actRename->setIcon(toolIcon(ToolIcon::Rename, m_darkMode));
-    m_actPrint->setIcon(toolIcon(ToolIcon::Print, m_darkMode));
     m_actClose->setIcon(toolIcon(ToolIcon::CloseTab, m_darkMode));
+    m_actCloseAll->setIcon(toolIcon(ToolIcon::CloseAll, m_darkMode));
+    m_actTrash->setIcon(toolIcon(ToolIcon::Trash, m_darkMode));
+    m_actSessionImport->setIcon(toolIcon(ToolIcon::SessionImport, m_darkMode));
+    m_actSessionExport->setIcon(toolIcon(ToolIcon::SessionExport, m_darkMode));
+    m_actPrint->setIcon(toolIcon(ToolIcon::Print, m_darkMode));
+    m_actReopenClosed->setIcon(toolIcon(ToolIcon::ReopenClosed, m_darkMode));
+    m_actOpenAllRecent->setIcon(toolIcon(ToolIcon::OpenFile, m_darkMode));
+    m_actClearRecent->setIcon(toolIcon(ToolIcon::ClearHistory, m_darkMode));
+    m_actExit->setIcon(toolIcon(ToolIcon::Exit, m_darkMode));
+
+    // Edit & Lines
     m_actUndo->setIcon(toolIcon(ToolIcon::Undo, m_darkMode));
     m_actRedo->setIcon(toolIcon(ToolIcon::Redo, m_darkMode));
+    m_actCut->setIcon(toolIcon(ToolIcon::Cut, m_darkMode));
+    m_actCopy->setIcon(toolIcon(ToolIcon::Copy, m_darkMode));
+    m_actPaste->setIcon(toolIcon(ToolIcon::Paste, m_darkMode));
+    m_actSelectAll->setIcon(toolIcon(ToolIcon::SelectAll, m_darkMode));
+    m_actDupLine->setIcon(toolIcon(ToolIcon::DuplicateLine, m_darkMode));
+    m_actDelLine->setIcon(toolIcon(ToolIcon::DeleteLine, m_darkMode));
+    m_actSortAsc->setIcon(toolIcon(ToolIcon::SortAsc, m_darkMode));
+    m_actSortDesc->setIcon(toolIcon(ToolIcon::SortDesc, m_darkMode));
+    m_actRemoveDupes->setIcon(toolIcon(ToolIcon::RemoveDupes, m_darkMode));
+    m_actTrimSpace->setIcon(toolIcon(ToolIcon::TrimSpace, m_darkMode));
+    m_actUpper->setIcon(toolIcon(ToolIcon::UpperCase, m_darkMode));
+    m_actLower->setIcon(toolIcon(ToolIcon::LowerCase, m_darkMode));
+
+    // Search
     m_actFind->setIcon(toolIcon(ToolIcon::Find, m_darkMode));
+    m_actFindAllOpen->setIcon(toolIcon(ToolIcon::FindAllOpen, m_darkMode));
+    m_actFindNext->setIcon(toolIcon(ToolIcon::FindNext, m_darkMode));
+    m_actFindPrev->setIcon(toolIcon(ToolIcon::FindPrev, m_darkMode));
     m_actReplace->setIcon(toolIcon(ToolIcon::Replace, m_darkMode));
+    m_actGoToLine->setIcon(toolIcon(ToolIcon::GoToLine, m_darkMode));
+
+    // View & Dual
     m_actDualView->setIcon(toolIcon(ToolIcon::DualView, m_darkMode));
     m_actSyncScroll->setIcon(toolIcon(ToolIcon::SyncScroll, m_darkMode));
     m_actCompare->setIcon(toolIcon(ToolIcon::DiffCompare, m_darkMode));
+    m_actClearDiff->setIcon(toolIcon(ToolIcon::ClearDiff, m_darkMode));
+    m_actReadOnlyBtn->setIcon(toolIcon(ToolIcon::ReadOnly, m_darkMode));
     m_actWordWrap->setIcon(toolIcon(ToolIcon::WordWrap, m_darkMode));
     m_actWhitespace->setIcon(toolIcon(ToolIcon::Whitespace, m_darkMode));
+    m_actSidebar->setIcon(toolIcon(ToolIcon::SidebarToggle, m_darkMode));
+    m_actZoomIn->setIcon(toolIcon(ToolIcon::ZoomIn, m_darkMode));
+    m_actZoomOut->setIcon(toolIcon(ToolIcon::ZoomOut, m_darkMode));
+    m_actZoomReset->setIcon(toolIcon(ToolIcon::ZoomReset, m_darkMode));
     m_actDarkMode->setIcon(toolIcon(m_darkMode ? ToolIcon::LightMode : ToolIcon::DarkMode, m_darkMode));
+
+    // Sidebar mini-toolbar
+    if (m_sbActOpenFolder) m_sbActOpenFolder->setIcon(toolIcon(ToolIcon::Workspace, m_darkMode));
+    if (m_sbActRefresh) m_sbActRefresh->setIcon(toolIcon(ToolIcon::Refresh, m_darkMode));
+    if (m_sbActCollapse) m_sbActCollapse->setIcon(toolIcon(ToolIcon::CollapseAll, m_darkMode));
+    if (m_sbActLocate) m_sbActLocate->setIcon(toolIcon(ToolIcon::LocateFile, m_darkMode));
+
+    // Help
+    m_actCheckUpdates->setIcon(toolIcon(ToolIcon::UpdateCheck, m_darkMode));
+    m_actAbout->setIcon(toolIcon(ToolIcon::Info, m_darkMode));
 }
 
 void MainWindow::setupStatusBar() {
@@ -2089,6 +2256,14 @@ void MainWindow::updateUiForCurrentTab() {
     const bool hasFile = (ed && !ed->filePath().isEmpty());
     if (m_actSave) m_actSave->setEnabled(ed && (ed->isTabDirty() || !hasFile));
     if (m_actReload) m_actReload->setEnabled(hasFile);
+    if (m_actOpenFolder) m_actOpenFolder->setEnabled(hasFile);
+    if (m_actExternalOpen) m_actExternalOpen->setEnabled(hasFile);
+    if (m_actTrash) m_actTrash->setEnabled(hasFile);
+    if (m_actReadOnlyBtn && ed) {
+        const bool blocked = m_actReadOnlyBtn->blockSignals(true);
+        m_actReadOnlyBtn->setChecked(ed->isReadOnly());
+        m_actReadOnlyBtn->blockSignals(blocked);
+    }
 }
 
 void MainWindow::showTabContextMenu(QTabWidget* pane, const QPoint& pos) {
@@ -2099,38 +2274,39 @@ void MainWindow::showTabContextMenu(QTabWidget* pane, const QPoint& pos) {
     const bool hasFile = !ed->filePath().isEmpty();
 
     QMenu menu(this);
-    QAction* actClose = menu.addAction(QStringLiteral("关闭"), this, [this, pane, idx]() { closeTabInPane(pane, idx); });
+    QAction* actClose = menu.addAction(toolIcon(ToolIcon::CloseTab, m_darkMode), QStringLiteral("关闭"), this, [this, pane, idx]() { closeTabInPane(pane, idx); });
     actClose->setEnabled(!ed->isPinned());
 
-    QMenu* closeMulti = menu.addMenu(QStringLiteral("关闭多个标签页"));
+    QMenu* closeMulti = menu.addMenu(toolIcon(ToolIcon::CloseAll, m_darkMode), QStringLiteral("关闭多个标签页"));
     populateCloseMultipleMenu(closeMulti, pane, idx);
 
-    menu.addAction(ed->isPinned() ? QStringLiteral("取消固定标签页") : QStringLiteral("固定标签页"),
+    menu.addAction(toolIcon(ToolIcon::Pin, m_darkMode),
+                   ed->isPinned() ? QStringLiteral("取消固定标签页") : QStringLiteral("固定标签页"),
                    this, [this, pane, idx]() { togglePinTab(pane, idx); });
     menu.addSeparator();
 
-    QAction* actSave = menu.addAction(QStringLiteral("保存"), this, [this, ed]() { saveEditor(ed, false); });
+    QAction* actSave = menu.addAction(toolIcon(ToolIcon::Save, m_darkMode), QStringLiteral("保存"), this, [this, ed]() { saveEditor(ed, false); });
     actSave->setEnabled(ed->isTabDirty() || !hasFile);
-    menu.addAction(QStringLiteral("另存为..."), this, [this, ed]() { saveEditor(ed, true); });
+    menu.addAction(toolIcon(ToolIcon::SaveAs, m_darkMode), QStringLiteral("另存为..."), this, [this, ed]() { saveEditor(ed, true); });
 
-    QMenu* openTo = menu.addMenu(QStringLiteral("打开至"));
+    QMenu* openTo = menu.addMenu(toolIcon(ToolIcon::OpenFolder, m_darkMode), QStringLiteral("打开至"));
     openTo->setEnabled(hasFile);
-    openTo->addAction(QStringLiteral("打开所在文件夹"), this, [this, ed]() { revealFolder(ed->filePath()); });
-    openTo->addAction(QStringLiteral("使用默认程序打开"), this, [this, ed]() { openWithDefaultApp(ed->filePath()); });
+    openTo->addAction(toolIcon(ToolIcon::OpenFolder, m_darkMode), QStringLiteral("打开所在文件夹"), this, [this, ed]() { revealFolder(ed->filePath()); });
+    openTo->addAction(toolIcon(ToolIcon::ExternalOpen, m_darkMode), QStringLiteral("使用默认程序打开"), this, [this, ed]() { openWithDefaultApp(ed->filePath()); });
 
-    menu.addAction(QStringLiteral("重命名..."), this, [this, ed]() { renameEditor(ed); });
+    menu.addAction(toolIcon(ToolIcon::Rename, m_darkMode), QStringLiteral("重命名..."), this, [this, ed]() { renameEditor(ed); });
 
-    QAction* actTrash = menu.addAction(QStringLiteral("移至回收站"), this, [this, pane, idx]() { moveFileToTrash(pane, idx); });
+    QAction* actTrash = menu.addAction(toolIcon(ToolIcon::Trash, m_darkMode), QStringLiteral("移至回收站"), this, [this, pane, idx]() { moveFileToTrash(pane, idx); });
     actTrash->setEnabled(hasFile);
 
-    QAction* actReload = menu.addAction(QStringLiteral("重新加载"), this, [this, pane, idx]() {
+    QAction* actReload = menu.addAction(toolIcon(ToolIcon::Reload, m_darkMode), QStringLiteral("重新加载"), this, [this, pane, idx]() {
         pane->setCurrentIndex(idx);
         m_activePane = pane;
         reloadCurrentFile(EncodingId::Utf8, false);
     });
     actReload->setEnabled(hasFile);
 
-    menu.addAction(QStringLiteral("打印..."), this, [this, ed]() { printEditor(ed); });
+    menu.addAction(toolIcon(ToolIcon::Print, m_darkMode), QStringLiteral("打印..."), this, [this, ed]() { printEditor(ed); });
     menu.addSeparator();
 
     QAction* actRO = menu.addAction(QStringLiteral("设置为只读（仅本程序中）"));
@@ -2143,21 +2319,21 @@ void MainWindow::showTabContextMenu(QTabWidget* pane, const QPoint& pos) {
     });
     menu.addSeparator();
 
-    QMenu* copyMenu = menu.addMenu(QStringLiteral("复制到剪贴板"));
+    QMenu* copyMenu = menu.addMenu(toolIcon(ToolIcon::Copy, m_darkMode), QStringLiteral("复制到剪贴板"));
     copyMenu->setEnabled(hasFile);
-    copyMenu->addAction(QStringLiteral("完整路径"), this, [ed]() {
+    copyMenu->addAction(toolIcon(ToolIcon::Copy, m_darkMode), QStringLiteral("完整路径"), this, [ed]() {
         QGuiApplication::clipboard()->setText(QDir::toNativeSeparators(ed->filePath()));
     });
-    copyMenu->addAction(QStringLiteral("文件名"), this, [ed]() {
+    copyMenu->addAction(toolIcon(ToolIcon::Copy, m_darkMode), QStringLiteral("文件名"), this, [ed]() {
         QGuiApplication::clipboard()->setText(QFileInfo(ed->filePath()).fileName());
     });
-    copyMenu->addAction(QStringLiteral("所在目录路径"), this, [ed]() {
+    copyMenu->addAction(toolIcon(ToolIcon::OpenFolder, m_darkMode), QStringLiteral("所在目录路径"), this, [ed]() {
         QGuiApplication::clipboard()->setText(QDir::toNativeSeparators(QFileInfo(ed->filePath()).absolutePath()));
     });
 
-    QMenu* moveMenu = menu.addMenu(QStringLiteral("移动文档"));
-    moveMenu->addAction(QStringLiteral("移动到另一视图"), this, [this, pane, idx]() { moveTabToOtherView(pane, idx); });
-    moveMenu->addAction(QStringLiteral("在另一视图中打开副本"), this, [this, pane, idx]() { cloneTabToOtherView(pane, idx); });
+    QMenu* moveMenu = menu.addMenu(toolIcon(ToolIcon::DualView, m_darkMode), QStringLiteral("移动文档"));
+    moveMenu->addAction(toolIcon(ToolIcon::DualView, m_darkMode), QStringLiteral("移动到另一视图"), this, [this, pane, idx]() { moveTabToOtherView(pane, idx); });
+    moveMenu->addAction(toolIcon(ToolIcon::SaveCopy, m_darkMode), QStringLiteral("在另一视图中打开副本"), this, [this, pane, idx]() { cloneTabToOtherView(pane, idx); });
 
     QMenu* colorMenu = menu.addMenu(QStringLiteral("设置标签颜色"));
     const QList<QPair<QString, QColor>> palette = {

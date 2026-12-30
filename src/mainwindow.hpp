@@ -162,6 +162,11 @@ private:
     QDockWidget* m_sidebarDock = nullptr;
     QTreeView* m_treeView = nullptr;
     QFileSystemModel* m_fsModel = nullptr;
+    QToolBar* m_mainToolbar = nullptr;
+    QAction* m_sbActOpenFolder = nullptr;
+    QAction* m_sbActRefresh = nullptr;
+    QAction* m_sbActCollapse = nullptr;
+    QAction* m_sbActLocate = nullptr;
 
     QDockWidget* m_searchDock = nullptr;
     QTreeWidget* m_searchTree = nullptr;
@@ -189,18 +194,48 @@ private:
 
     QAction* m_actNew = nullptr;
     QAction* m_actOpen = nullptr;
+    QAction* m_actOpenFolder = nullptr;
+    QAction* m_actExternalOpen = nullptr;
     QAction* m_actWorkspace = nullptr;
     QAction* m_actReload = nullptr;
     QAction* m_actSave = nullptr;
+    QAction* m_actSaveAs = nullptr;
+    QAction* m_actSaveCopy = nullptr;
     QAction* m_actSaveAll = nullptr;
     QAction* m_actRename = nullptr;
     QAction* m_actPrint = nullptr;
     QAction* m_actClose = nullptr;
+    QAction* m_actCloseAll = nullptr;
+    QAction* m_actTrash = nullptr;
+    QAction* m_actSessionImport = nullptr;
+    QAction* m_actSessionExport = nullptr;
+    QAction* m_actExit = nullptr;
+
     QAction* m_actUndo = nullptr;
     QAction* m_actRedo = nullptr;
+    QAction* m_actCut = nullptr;
+    QAction* m_actCopy = nullptr;
+    QAction* m_actPaste = nullptr;
+    QAction* m_actSelectAll = nullptr;
+    QAction* m_actDupLine = nullptr;
+    QAction* m_actDelLine = nullptr;
+    QAction* m_actSortAsc = nullptr;
+    QAction* m_actSortDesc = nullptr;
+    QAction* m_actRemoveDupes = nullptr;
+    QAction* m_actTrimSpace = nullptr;
+    QAction* m_actUpper = nullptr;
+    QAction* m_actLower = nullptr;
+
     QAction* m_actFind = nullptr;
+    QAction* m_actFindAllOpen = nullptr;
+    QAction* m_actFindNext = nullptr;
+    QAction* m_actFindPrev = nullptr;
     QAction* m_actReplace = nullptr;
+    QAction* m_actGoToLine = nullptr;
+
     QAction* m_actCompare = nullptr;
+    QAction* m_actClearDiff = nullptr;
+    QAction* m_actReadOnlyBtn = nullptr;
     QAction* m_actWordWrap = nullptr;
     QAction* m_actWhitespace = nullptr;
     QAction* m_actLineNumbers = nullptr;
@@ -208,10 +243,15 @@ private:
     QAction* m_actSearchDock = nullptr;
     QAction* m_actDualView = nullptr;
     QAction* m_actSyncScroll = nullptr;
+    QAction* m_actZoomIn = nullptr;
+    QAction* m_actZoomOut = nullptr;
+    QAction* m_actZoomReset = nullptr;
     QAction* m_actDarkMode = nullptr;
     QAction* m_actUseSpaces = nullptr;
     QAction* m_actRestoreSession = nullptr;
     QAction* m_actAutoCheckUpdates = nullptr;
+    QAction* m_actCheckUpdates = nullptr;
+    QAction* m_actAbout = nullptr;
     QMenu* m_encodingMenu = nullptr;
     QMenu* m_languageMenu = nullptr;
 
@@ -225,6 +265,8 @@ private:
     bool m_syncingScroll = false;
     bool m_restoreSession = true;
     bool m_autoCheckUpdates = true;
+    bool m_sidebarVisible = false;
+    int m_toolbarIconSize = 18;
     int m_tabSize = 4;
     int m_fontSize = 11;
     QString m_workspaceRoot;
