@@ -16,6 +16,7 @@
 #include <QFileInfo>
 #include <QFileSystemModel>
 #include <QGuiApplication>
+#include <QHash>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -38,6 +39,7 @@
 #include <QTabWidget>
 #include <QTextBlock>
 #include <QTextCursor>
+#include <QTimer>
 #include <QToolBar>
 #include <QTreeView>
 #include <QTreeWidget>
@@ -146,6 +148,12 @@ MainWindow::MainWindow(const QStringList& initialFiles, QWidget* parent)
         newTab(!restored, m_primaryTabs);
     }
 
+    // Periodic silent backup snapshot (every 15s) just like Notepad++
+    m_sessionTimer = new QTimer(this);
+    m_sessionTimer->setInterval(15000);
+    connect(m_sessionTimer, &QTimer::timeout, this, &MainWindow::saveSession);
+    m_sessionTimer->start();
+
     updateUiForCurrentTab();
 }
 
@@ -212,40 +220,100 @@ QString MainWindow::sessionFilePath() const {
     return dir + QStringLiteral("/session.json");
 }
 
+QString MainWindow::backupDirPath() const {
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/backup");
+    QDir().mkpath(dir);
+    return dir;
+}
+
+void MainWindow::cleanupUnusedBackups(const QSet<QString>& usedFiles) {
+    QDir dir(backupDirPath());
+    const QStringList existing = dir.entryList(QDir::Files);
+    for (const QString& name : existing) {
+        if (!usedFiles.contains(name)) {
+            dir.remove(name);
+        }
+    }
+}
+
 void MainWindow::saveSession() {
     if (!m_restoreSession) return;
 
-    auto serializePane = [](QTabWidget* pane) {
+    const QString bDir = backupDirPath();
+    QSet<QString> usedBackups;
+
+    auto writeBackupSnapshot = [&](CodeEditor* ed, const QString& prefix) -> QString {
+        const QString fileName = QStringLiteral("%1_%2.bak")
+                                     .arg(prefix, QString::number(static_cast<qulonglong>(qHash(ed->filePath().isEmpty() ? ed->displayTitle() : ed->filePath())), 16));
+        QString finalName = fileName;
+        int salt = 1;
+        while (usedBackups.contains(finalName)) {
+            finalName = QStringLiteral("%1_%2.bak").arg(prefix).arg(salt++);
+        }
+        const QString fullPath = bDir + QLatin1Char('/') + finalName;
+        QFile f(fullPath);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write(ed->toPlainText().toUtf8());
+            f.close();
+            usedBackups.insert(finalName);
+            return finalName;
+        }
+        return {};
+    };
+
+    auto serializePane = [&](QTabWidget* pane, const QString& paneTag) {
         QJsonArray arr;
         for (int i = 0; i < pane->count(); ++i) {
             auto* ed = qobject_cast<CodeEditor*>(pane->widget(i));
-            if (!ed || ed->filePath().isEmpty()) continue;
-            if (!QFileInfo::exists(ed->filePath())) continue;
+            if (!ed) continue;
+
+            const bool hasDiskPath = !ed->filePath().isEmpty() && QFileInfo::exists(ed->filePath());
+            const bool isDirty = ed->isTabDirty();
+            const bool isUntitledWithText = !hasDiskPath && !ed->toPlainText().isEmpty();
+
+            // Skip pristine empty untitled tabs (and skip untouched initial welcome tab)
+            if (!hasDiskPath && !isUntitledWithText) continue;
+            if (!hasDiskPath && m_isInitialWelcomeTab && !isDirty && m_primaryTabs->count() == 1 && m_secondaryTabs->count() == 0) {
+                continue;
+            }
+
             QJsonObject obj;
-            obj.insert(QStringLiteral("filePath"), ed->filePath());
+            obj.insert(QStringLiteral("filePath"), hasDiskPath ? ed->filePath() : QString());
+            obj.insert(QStringLiteral("title"), ed->displayTitle());
             obj.insert(QStringLiteral("encoding"), static_cast<int>(ed->encoding()));
             obj.insert(QStringLiteral("eol"), static_cast<int>(ed->eol()));
             obj.insert(QStringLiteral("languageId"), ed->languageId());
             obj.insert(QStringLiteral("cursorPos"), ed->textCursor().position());
             obj.insert(QStringLiteral("scrollV"), ed->verticalScrollBar()->value());
+            obj.insert(QStringLiteral("isDirty"), isDirty);
+
+            if (isDirty || !hasDiskPath) {
+                const QString bak = writeBackupSnapshot(ed, QStringLiteral("%1_%2").arg(paneTag).arg(i));
+                if (!bak.isEmpty()) {
+                    obj.insert(QStringLiteral("backupFile"), bak);
+                }
+            }
             arr.append(obj);
         }
         return arr;
     };
 
     QJsonObject root;
+    root.insert(QStringLiteral("version"), 2);
     root.insert(QStringLiteral("splitOpen"), m_secondaryTabs->isVisible());
     root.insert(QStringLiteral("syncScroll"), m_syncScroll);
     root.insert(QStringLiteral("primaryActive"), m_primaryTabs->currentIndex());
     root.insert(QStringLiteral("secondaryActive"), m_secondaryTabs->currentIndex());
-    root.insert(QStringLiteral("primary"), serializePane(m_primaryTabs));
-    root.insert(QStringLiteral("secondary"), serializePane(m_secondaryTabs));
+    root.insert(QStringLiteral("primary"), serializePane(m_primaryTabs, QStringLiteral("p")));
+    root.insert(QStringLiteral("secondary"), serializePane(m_secondaryTabs, QStringLiteral("s")));
 
     QFile file(sessionFilePath());
     if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
         file.close();
     }
+
+    cleanupUnusedBackups(usedBackups);
 }
 
 bool MainWindow::restoreSession() {
@@ -260,27 +328,80 @@ bool MainWindow::restoreSession() {
     const QJsonArray primary = root.value(QStringLiteral("primary")).toArray();
     const QJsonArray secondary = root.value(QStringLiteral("secondary")).toArray();
     const bool splitOpen = root.value(QStringLiteral("splitOpen")).toBool(false);
+    const QString bDir = backupDirPath();
 
     int loadedCount = 0;
+    auto bumpSeqFromTitle = [this](const QString& title) {
+        static const QRegularExpression re(QStringLiteral("^新文件\\s+(\\d+)$"));
+        const QRegularExpressionMatch m = re.match(title);
+        if (m.hasMatch()) {
+            const int n = m.captured(1).toInt();
+            if (n >= m_newFileSeq) m_newFileSeq = n + 1;
+        }
+    };
+
     auto loadPane = [&](const QJsonArray& arr, QTabWidget* pane) {
         for (const QJsonValue& val : arr) {
             const QJsonObject obj = val.toObject();
             const QString fp = obj.value(QStringLiteral("filePath")).toString();
-            if (fp.isEmpty() || !QFileInfo::exists(fp)) continue;
+            const QString title = obj.value(QStringLiteral("title")).toString();
+            const QString bakName = obj.value(QStringLiteral("backupFile")).toString();
+            const bool isDirty = obj.value(QStringLiteral("isDirty")).toBool(false);
 
-            CodeEditor* ed = openFilePath(fp, false, pane);
+            CodeEditor* ed = nullptr;
+            QString backupText;
+            bool hasBackup = false;
+            if (!bakName.isEmpty()) {
+                QFile bf(bDir + QLatin1Char('/') + bakName);
+                if (bf.open(QIODevice::ReadOnly)) {
+                    backupText = QString::fromUtf8(bf.readAll());
+                    bf.close();
+                    hasBackup = true;
+                }
+            }
+
+            if (!fp.isEmpty() && QFileInfo::exists(fp)) {
+                ed = openFilePath(fp, false, pane);
+                if (ed && hasBackup && isDirty) {
+                    ed->setPlainText(backupText);
+                    ed->document()->setModified(true);
+                }
+            } else if (hasBackup) {
+                newTab(false, pane);
+                ed = editorAt(pane, pane->currentIndex());
+                if (ed) {
+                    if (!title.isEmpty()) {
+                        ed->setDisplayTitle(title);
+                        bumpSeqFromTitle(title);
+                    }
+                    ed->setPlainText(backupText);
+                    ed->document()->setModified(isDirty);
+                    updateTabAppearance(ed);
+                }
+            }
+
             if (!ed) continue;
 
+            if (obj.contains(QStringLiteral("encoding"))) {
+                const auto enc = static_cast<EncodingId>(obj.value(QStringLiteral("encoding")).toInt(0));
+                if (isCodecAvailable(enc)) ed->setEncoding(enc, !isDirty);
+            }
+            if (obj.contains(QStringLiteral("eol"))) {
+                const auto eol = static_cast<EolType>(obj.value(QStringLiteral("eol")).toInt(0));
+                ed->setEol(eol, !isDirty);
+            }
             const QString langId = obj.value(QStringLiteral("languageId")).toString();
             if (!langId.isEmpty()) ed->setLanguageId(langId);
 
-            const int pos = qBound(0, obj.value(QStringLiteral("cursorPos")).toInt(0), ed->document()->characterCount() - 1);
+            const int maxPos = qMax(0, ed->document()->characterCount() - 1);
+            const int pos = qBound(0, obj.value(QStringLiteral("cursorPos")).toInt(0), maxPos);
             QTextCursor c = ed->textCursor();
             c.setPosition(pos);
             ed->setTextCursor(c);
 
             const int scrollV = obj.value(QStringLiteral("scrollV")).toInt(0);
             ed->verticalScrollBar()->setValue(scrollV);
+            updateTabAppearance(ed);
             ++loadedCount;
         }
     };
@@ -1634,26 +1755,30 @@ void MainWindow::dropEvent(QDropEvent* event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    for (QTabWidget* pane : {m_primaryTabs, m_secondaryTabs}) {
-        for (int i = 0; i < pane->count(); ++i) {
-            auto* ed = editorAt(pane, i);
-            if (ed && ed->isTabDirty()) {
-                pane->setCurrentIndex(i);
-                m_activePane = pane;
-                const auto btn = QMessageBox::question(
-                    this,
-                    QStringLiteral("保存"),
-                    QStringLiteral("是否保存文件 \"%1\"？").arg(ed->displayTitle()),
-                    QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
-                    QMessageBox::Yes
-                );
-                if (btn == QMessageBox::Cancel) {
-                    event->ignore();
-                    return;
-                }
-                if (btn == QMessageBox::Yes && !saveEditor(ed, false)) {
-                    event->ignore();
-                    return;
+    // Authentic Notepad++ behavior: when session restore is enabled, silently snapshot
+    // all open tabs (including unsaved scratch tabs & dirty edits) without nagging on exit.
+    if (!m_restoreSession) {
+        for (QTabWidget* pane : {m_primaryTabs, m_secondaryTabs}) {
+            for (int i = 0; i < pane->count(); ++i) {
+                auto* ed = editorAt(pane, i);
+                if (ed && ed->isTabDirty()) {
+                    pane->setCurrentIndex(i);
+                    m_activePane = pane;
+                    const auto btn = QMessageBox::question(
+                        this,
+                        QStringLiteral("保存"),
+                        QStringLiteral("是否保存文件 \"%1\"？").arg(ed->displayTitle()),
+                        QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
+                        QMessageBox::Yes
+                    );
+                    if (btn == QMessageBox::Cancel) {
+                        event->ignore();
+                        return;
+                    }
+                    if (btn == QMessageBox::Yes && !saveEditor(ed, false)) {
+                        event->ignore();
+                        return;
+                    }
                 }
             }
         }

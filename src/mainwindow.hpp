@@ -18,6 +18,7 @@ class QMenu;
 class QPushButton;
 class QSplitter;
 class QTabWidget;
+class QTimer;
 class QTreeView;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -93,6 +94,8 @@ private:
     void saveSession();
     bool restoreSession();
     QString sessionFilePath() const;
+    QString backupDirPath() const;
+    void cleanupUnusedBackups(const QSet<QString>& usedFiles);
 
     QTabWidget* activePane() const;
     QTabWidget* otherPane(QTabWidget* pane) const;
@@ -120,6 +123,7 @@ private:
     QTabWidget* m_primaryTabs = nullptr;
     QTabWidget* m_secondaryTabs = nullptr;
     QTabWidget* m_activePane = nullptr;
+    QTimer* m_sessionTimer = nullptr;
 
     QDockWidget* m_sidebarDock = nullptr;
     QTreeView* m_treeView = nullptr;
