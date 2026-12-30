@@ -5,6 +5,7 @@
 #include <QKeyEvent>
 #include <QPainter>
 #include <QRegularExpression>
+#include <QScrollBar>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextOption>
@@ -49,6 +50,12 @@ CodeEditor::CodeEditor(QWidget* parent)
     connect(this, &QPlainTextEdit::cursorPositionChanged, this, &CodeEditor::highlightCurrentLine);
     connect(document(), &QTextDocument::modificationChanged, this, [this](bool) {
         emit dirtyStateChanged(isTabDirty());
+    });
+    connect(verticalScrollBar(), &QScrollBar::valueChanged, this, [this](int val) {
+        emit scrollChanged(val, true);
+    });
+    connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, [this](int val) {
+        emit scrollChanged(val, false);
     });
 
     updateLineNumberAreaWidth(0);
@@ -136,6 +143,21 @@ void CodeEditor::lineNumberAreaPaintEvent(QPaintEvent* event) {
 
 void CodeEditor::highlightCurrentLine() {
     QList<QTextEdit::ExtraSelection> extraSelections;
+
+    // Diff comparison line highlights (drawn underneath current-line highlight)
+    if (!m_diffLines.isEmpty()) {
+        const QColor diffBg = m_darkMode ? m_diffDarkColor : m_diffLightColor;
+        for (const int lineNum : m_diffLines) {
+            const QTextBlock blk = document()->findBlockByNumber(lineNum);
+            if (!blk.isValid()) continue;
+            QTextEdit::ExtraSelection sel;
+            sel.format.setBackground(diffBg);
+            sel.format.setProperty(QTextFormat::FullWidthSelection, true);
+            QTextCursor dc(blk);
+            sel.cursor = dc;
+            extraSelections.append(sel);
+        }
+    }
 
     if (!isReadOnly()) {
         QTextEdit::ExtraSelection selection;
@@ -399,6 +421,19 @@ void CodeEditor::trimTrailingWhitespace() {
         block = block.next();
     }
     c.endEditBlock();
+}
+
+void CodeEditor::setDiffHighlightLines(const QSet<int>& lines, const QColor& lightColor, const QColor& darkColor) {
+    m_diffLines = lines;
+    m_diffLightColor = lightColor;
+    m_diffDarkColor = darkColor;
+    highlightCurrentLine();
+}
+
+void CodeEditor::clearDiffHighlights() {
+    if (m_diffLines.isEmpty()) return;
+    m_diffLines.clear();
+    highlightCurrentLine();
 }
 
 } // namespace nppm

@@ -1,8 +1,10 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QString>
+#include <QVector>
 
 #include "encoding.hpp"
 #include "finddialog.hpp"
@@ -14,8 +16,11 @@ class QFileSystemModel;
 class QLabel;
 class QMenu;
 class QPushButton;
+class QSplitter;
 class QTabWidget;
 class QTreeView;
+class QTreeWidget;
+class QTreeWidgetItem;
 
 namespace nppm {
 
@@ -34,56 +39,96 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
-    void newTab(bool withWelcome = false);
+    void newTab(bool withWelcome = false, QTabWidget* targetPane = nullptr);
     void openFilesDialog();
     void openFolderDialog();
     bool saveCurrentTab();
     bool saveCurrentTabAs();
     void saveAllTabs();
-    bool closeTab(int index);
-    void closeOtherTabs(int keepIndex);
+    bool closeTabInPane(QTabWidget* pane, int index);
+    void closeOtherTabsInPane(QTabWidget* pane, int keepIndex);
     void closeAllTabs();
     void reloadCurrentFile(EncodingId forcedEncoding, bool useForced);
 
+    // Dual view & diff
+    void toggleDualView(bool enabled);
+    void moveTabToOtherView(QTabWidget* sourcePane, int index);
+    void cloneTabToOtherView(QTabWidget* sourcePane, int index);
+    void compareDualViews();
+    void clearAllDiffHighlights();
+
+    // Find & Replace + Find in All Open Documents
     void openFindDialog(int mode);
     void handleFindNext(const nppm::FindQueryOptions& opts);
     void handleFindPrev(const nppm::FindQueryOptions& opts);
     void handleCount(const nppm::FindQueryOptions& opts);
+    void handleFindInAllOpen(const nppm::FindQueryOptions& opts);
     void handleReplace(const nppm::FindQueryOptions& opts);
     void handleReplaceAll(const nppm::FindQueryOptions& opts);
     void goToLineDialog();
+    void onSearchResultActivated(QTreeWidgetItem* item, int column);
 
     void updateUiForCurrentTab();
-    void showTabContextMenu(const QPoint& pos);
+    void showTabContextMenu(QTabWidget* pane, const QPoint& pos);
     void showEolMenu();
     void showEncodingMenu();
 
 private:
+    struct SearchHit {
+        QPointer<CodeEditor> editor;
+        int pos = 0;
+        int length = 0;
+    };
+
     void setupMenus();
     void setupToolbar();
     void setupSidebar();
+    void setupSearchDock();
     void setupStatusBar();
+    QTabWidget* createTabPane();
+    void wireEditorSignals(CodeEditor* ed);
+
     void loadSettings();
     void saveSettings();
+    void saveSession();
+    bool restoreSession();
+    QString sessionFilePath() const;
 
+    QTabWidget* activePane() const;
+    QTabWidget* otherPane(QTabWidget* pane) const;
+    QVector<CodeEditor*> allEditors() const;
     CodeEditor* currentEditor() const;
-    CodeEditor* editorAt(int index) const;
-    int findTabByPath(const QString& path) const;
-    void openFilePath(const QString& filePath, bool replaceWelcomeIfPristine = false);
+    CodeEditor* editorAt(QTabWidget* pane, int index) const;
+    bool locateEditor(CodeEditor* ed, QTabWidget** paneOut, int* indexOut) const;
+    bool findTabByPath(const QString& path, QTabWidget** paneOut, int* indexOut) const;
+    void collapseEmptySecondaryPane();
+
+    CodeEditor* openFilePath(const QString& filePath, bool replaceWelcomeIfPristine = false, QTabWidget* targetPane = nullptr);
     bool saveEditor(CodeEditor* editor, bool forceSaveAs);
     void applySettingsToAllEditors();
-    void updateTabAppearance(int index);
+    void updateTabAppearance(CodeEditor* ed);
     void updateStatusBar();
     void updateWindowTitle();
 
     QIcon floppyIcon(bool dirty) const;
     QRegularExpression buildRegex(const FindQueryOptions& opts, QString* errorOut) const;
     bool searchInEditor(CodeEditor* editor, const FindQueryOptions& opts, bool backward, QString* statusOut);
+    void syncScrollFrom(CodeEditor* source, int value, bool vertical);
 
-    QTabWidget* m_tabs = nullptr;
+    QSplitter* m_splitter = nullptr;
+    QTabWidget* m_primaryTabs = nullptr;
+    QTabWidget* m_secondaryTabs = nullptr;
+    QTabWidget* m_activePane = nullptr;
+
     QDockWidget* m_sidebarDock = nullptr;
     QTreeView* m_treeView = nullptr;
     QFileSystemModel* m_fsModel = nullptr;
+
+    QDockWidget* m_searchDock = nullptr;
+    QTreeWidget* m_searchTree = nullptr;
+    QLabel* m_searchSummary = nullptr;
+    QVector<SearchHit> m_searchHits;
+
     FindReplaceDialog* m_findDialog = nullptr;
 
     // Status bar widgets
@@ -99,8 +144,12 @@ private:
     QAction* m_actWhitespace = nullptr;
     QAction* m_actLineNumbers = nullptr;
     QAction* m_actSidebar = nullptr;
+    QAction* m_actSearchDock = nullptr;
+    QAction* m_actDualView = nullptr;
+    QAction* m_actSyncScroll = nullptr;
     QAction* m_actDarkMode = nullptr;
     QAction* m_actUseSpaces = nullptr;
+    QAction* m_actRestoreSession = nullptr;
     QMenu* m_encodingMenu = nullptr;
     QMenu* m_languageMenu = nullptr;
 
@@ -110,6 +159,9 @@ private:
     bool m_showLineNumbers = true;
     bool m_darkMode = false;
     bool m_useSpaces = true;
+    bool m_syncScroll = false;
+    bool m_syncingScroll = false;
+    bool m_restoreSession = true;
     int m_tabSize = 4;
     int m_fontSize = 11;
     QString m_workspaceRoot;

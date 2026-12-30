@@ -17,6 +17,9 @@
 #include <QFileSystemModel>
 #include <QGuiApplication>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QMenu>
 #include <QMenuBar>
@@ -25,15 +28,21 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
-#include <QRegularExpression>
+#include <QScrollBar>
+#include <QSet>
 #include <QSettings>
+#include <QSplitter>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QTextBlock>
 #include <QTextCursor>
 #include <QToolBar>
 #include <QTreeView>
+#include <QTreeWidget>
 #include <QUrl>
+#include <QVBoxLayout>
 
 #include "codeeditor.hpp"
 #include "languages.hpp"
@@ -49,12 +58,14 @@ const QString kWelcomeText = QStringLiteral(
     "// 核心特性：\n"
     "//   1. 纯原生 C++ 编译，支持 Windows / Linux / macOS，启动快、内存占用低\n"
     "//   2. 多标签页编辑（橙色顶部激活条、蓝/红软盘保存图标、中键关闭、右键菜单）\n"
-    "//   3. 文件夹作为工作区侧边栏 & 拖拽文件直接打开\n"
-    "//   4. 多语言语法高亮、行号、当前行高亮、括号匹配、自动缩进\n"
-    "//   5. 查找 / 替换对话框（Ctrl+F / Ctrl+H）：支持正则、大小写、全词、循环查找、计数\n"
-    "//   6. 编码自动检测、转换与重新加载（UTF-8 / UTF-8-BOM / UTF-16 / GBK / GB18030 / Big5 等）\n"
-    "//   7. 换行符检测与转换（Windows CRLF / Unix LF / Macintosh CR）\n"
-    "//   8. 浅色 / 深色主题切换、自动换行、显示空白字符、Ctrl+滚轮缩放、跳转到行（Ctrl+G）\n"
+    "//   3. 双视图分屏对比（支持同步滚动与行差异高亮，右键标签可移动/复制至另一视图）\n"
+    "//   4. 文件夹作为工作区侧边栏 & 拖拽文件直接打开\n"
+    "//   5. 多语言语法高亮、行号、当前行高亮、括号匹配、自动缩进\n"
+    "//   6. 查找 / 替换对话框（Ctrl+F / Ctrl+H）：支持正则、计数与【在所有打开文件中查找】\n"
+    "//   7. 编码自动检测、转换与重新加载（UTF-8 / UTF-8-BOM / UTF-16 / GBK / GB18030 / Big5 等）\n"
+    "//   8. 换行符检测与转换（Windows CRLF / Unix LF / Macintosh CR）\n"
+    "//   9. 会话记忆（重启自动恢复上次打开的文件、光标位置、滚动条与分屏状态）\n"
+    "//  10. 浅色 / 深色主题切换、自动换行、显示空白字符、Ctrl+滚轮缩放、跳转到行（Ctrl+G）\n"
     "\n"
     "#include <iostream>\n"
     "\n"
@@ -63,6 +74,10 @@ const QString kWelcomeText = QStringLiteral(
     "    return 0;\n"
     "}\n"
 );
+
+QStringList splitLines(const QString& text) {
+    return text.split(QLatin1Char('\n'));
+}
 
 } // namespace
 
@@ -75,42 +90,87 @@ MainWindow::MainWindow(const QStringList& initialFiles, QWidget* parent)
 
     loadSettings();
 
-    m_tabs = new QTabWidget(this);
-    m_tabs->setTabsClosable(true);
-    m_tabs->setMovable(true);
-    m_tabs->setDocumentMode(true);
-    m_tabs->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
-    m_tabs->tabBar()->installEventFilter(this);
-    setCentralWidget(m_tabs);
+    m_splitter = new QSplitter(Qt::Horizontal, this);
+    m_splitter->setChildrenCollapsible(false);
+    m_primaryTabs = createTabPane();
+    m_secondaryTabs = createTabPane();
+    m_secondaryTabs->setVisible(false);
+    m_activePane = m_primaryTabs;
+
+    m_splitter->addWidget(m_primaryTabs);
+    m_splitter->addWidget(m_secondaryTabs);
+    m_splitter->setStretchFactor(0, 1);
+    m_splitter->setStretchFactor(1, 1);
+    setCentralWidget(m_splitter);
 
     setupSidebar();
+    setupSearchDock();
     setupMenus();
     setupToolbar();
     setupStatusBar();
 
     qApp->setStyleSheet(appStyleSheet(m_darkMode));
 
-    connect(m_tabs, &QTabWidget::currentChanged, this, [this](int) { updateUiForCurrentTab(); });
-    connect(m_tabs, &QTabWidget::tabCloseRequested, this, [this](int idx) { closeTab(idx); });
-    connect(m_tabs->tabBar(), &QTabBar::customContextMenuRequested, this, &MainWindow::showTabContextMenu);
+    connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget* now) {
+        if (!now) return;
+        if (m_primaryTabs->isAncestorOf(now)) {
+            m_activePane = m_primaryTabs;
+            updateUiForCurrentTab();
+        } else if (m_secondaryTabs->isVisible() && m_secondaryTabs->isAncestorOf(now)) {
+            m_activePane = m_secondaryTabs;
+            updateUiForCurrentTab();
+        }
+    });
 
     m_findDialog = new FindReplaceDialog(this);
     connect(m_findDialog, &FindReplaceDialog::findNextRequested, this, &MainWindow::handleFindNext);
     connect(m_findDialog, &FindReplaceDialog::findPrevRequested, this, &MainWindow::handleFindPrev);
     connect(m_findDialog, &FindReplaceDialog::countRequested, this, &MainWindow::handleCount);
+    connect(m_findDialog, &FindReplaceDialog::findInAllOpenRequested, this, &MainWindow::handleFindInAllOpen);
     connect(m_findDialog, &FindReplaceDialog::replaceRequested, this, &MainWindow::handleReplace);
     connect(m_findDialog, &FindReplaceDialog::replaceAllRequested, this, &MainWindow::handleReplaceAll);
 
+    bool restored = false;
+    if (m_restoreSession) {
+        restored = restoreSession();
+    }
+
     if (!initialFiles.isEmpty()) {
         for (const QString& path : initialFiles) {
-            openFilePath(path, false);
+            openFilePath(path, false, m_primaryTabs);
         }
     }
-    if (m_tabs->count() == 0) {
-        newTab(true);
+
+    if (m_primaryTabs->count() == 0 && m_secondaryTabs->count() == 0) {
+        newTab(!restored, m_primaryTabs);
     }
 
     updateUiForCurrentTab();
+}
+
+QTabWidget* MainWindow::createTabPane() {
+    auto* pane = new QTabWidget(this);
+    pane->setTabsClosable(true);
+    pane->setMovable(true);
+    pane->setDocumentMode(true);
+    pane->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
+    pane->tabBar()->installEventFilter(this);
+
+    connect(pane, &QTabWidget::currentChanged, this, [this, pane](int) {
+        m_activePane = pane;
+        updateUiForCurrentTab();
+    });
+    connect(pane, &QTabWidget::tabCloseRequested, this, [this, pane](int idx) {
+        closeTabInPane(pane, idx);
+    });
+    connect(pane->tabBar(), &QTabBar::customContextMenuRequested, this, [this, pane](const QPoint& pos) {
+        showTabContextMenu(pane, pos);
+    });
+    connect(pane->tabBar(), &QTabBar::tabBarClicked, this, [this, pane](int) {
+        m_activePane = pane;
+        updateUiForCurrentTab();
+    });
+    return pane;
 }
 
 void MainWindow::loadSettings() {
@@ -120,6 +180,8 @@ void MainWindow::loadSettings() {
     m_showLineNumbers = s.value(QStringLiteral("editor/showLineNumbers"), true).toBool();
     m_darkMode = s.value(QStringLiteral("editor/darkMode"), false).toBool();
     m_useSpaces = s.value(QStringLiteral("editor/useSpaces"), true).toBool();
+    m_syncScroll = s.value(QStringLiteral("view/syncScroll"), false).toBool();
+    m_restoreSession = s.value(QStringLiteral("session/restore"), true).toBool();
     m_tabSize = s.value(QStringLiteral("editor/tabSize"), 4).toInt();
     m_fontSize = s.value(QStringLiteral("editor/fontSize"), 11).toInt();
     m_workspaceRoot = s.value(QStringLiteral("workspace/root")).toString();
@@ -135,10 +197,111 @@ void MainWindow::saveSettings() {
     s.setValue(QStringLiteral("editor/showLineNumbers"), m_showLineNumbers);
     s.setValue(QStringLiteral("editor/darkMode"), m_darkMode);
     s.setValue(QStringLiteral("editor/useSpaces"), m_useSpaces);
+    s.setValue(QStringLiteral("view/syncScroll"), m_syncScroll);
+    s.setValue(QStringLiteral("session/restore"), m_restoreSession);
     s.setValue(QStringLiteral("editor/tabSize"), m_tabSize);
     s.setValue(QStringLiteral("editor/fontSize"), m_fontSize);
     s.setValue(QStringLiteral("workspace/root"), m_workspaceRoot);
     s.setValue(QStringLiteral("window/geometry"), saveGeometry());
+}
+
+QString MainWindow::sessionFilePath() const {
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    QDir().mkpath(dir);
+    return dir + QStringLiteral("/session.json");
+}
+
+void MainWindow::saveSession() {
+    if (!m_restoreSession) return;
+
+    auto serializePane = [](QTabWidget* pane) {
+        QJsonArray arr;
+        for (int i = 0; i < pane->count(); ++i) {
+            auto* ed = qobject_cast<CodeEditor*>(pane->widget(i));
+            if (!ed || ed->filePath().isEmpty()) continue;
+            if (!QFileInfo::exists(ed->filePath())) continue;
+            QJsonObject obj;
+            obj.insert(QStringLiteral("filePath"), ed->filePath());
+            obj.insert(QStringLiteral("encoding"), static_cast<int>(ed->encoding()));
+            obj.insert(QStringLiteral("eol"), static_cast<int>(ed->eol()));
+            obj.insert(QStringLiteral("languageId"), ed->languageId());
+            obj.insert(QStringLiteral("cursorPos"), ed->textCursor().position());
+            obj.insert(QStringLiteral("scrollV"), ed->verticalScrollBar()->value());
+            arr.append(obj);
+        }
+        return arr;
+    };
+
+    QJsonObject root;
+    root.insert(QStringLiteral("splitOpen"), m_secondaryTabs->isVisible());
+    root.insert(QStringLiteral("syncScroll"), m_syncScroll);
+    root.insert(QStringLiteral("primaryActive"), m_primaryTabs->currentIndex());
+    root.insert(QStringLiteral("secondaryActive"), m_secondaryTabs->currentIndex());
+    root.insert(QStringLiteral("primary"), serializePane(m_primaryTabs));
+    root.insert(QStringLiteral("secondary"), serializePane(m_secondaryTabs));
+
+    QFile file(sessionFilePath());
+    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        file.close();
+    }
+}
+
+bool MainWindow::restoreSession() {
+    QFile file(sessionFilePath());
+    if (!file.open(QIODevice::ReadOnly)) return false;
+
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    file.close();
+    if (!doc.isObject()) return false;
+
+    const QJsonObject root = doc.object();
+    const QJsonArray primary = root.value(QStringLiteral("primary")).toArray();
+    const QJsonArray secondary = root.value(QStringLiteral("secondary")).toArray();
+    const bool splitOpen = root.value(QStringLiteral("splitOpen")).toBool(false);
+
+    int loadedCount = 0;
+    auto loadPane = [&](const QJsonArray& arr, QTabWidget* pane) {
+        for (const QJsonValue& val : arr) {
+            const QJsonObject obj = val.toObject();
+            const QString fp = obj.value(QStringLiteral("filePath")).toString();
+            if (fp.isEmpty() || !QFileInfo::exists(fp)) continue;
+
+            CodeEditor* ed = openFilePath(fp, false, pane);
+            if (!ed) continue;
+
+            const QString langId = obj.value(QStringLiteral("languageId")).toString();
+            if (!langId.isEmpty()) ed->setLanguageId(langId);
+
+            const int pos = qBound(0, obj.value(QStringLiteral("cursorPos")).toInt(0), ed->document()->characterCount() - 1);
+            QTextCursor c = ed->textCursor();
+            c.setPosition(pos);
+            ed->setTextCursor(c);
+
+            const int scrollV = obj.value(QStringLiteral("scrollV")).toInt(0);
+            ed->verticalScrollBar()->setValue(scrollV);
+            ++loadedCount;
+        }
+    };
+
+    loadPane(primary, m_primaryTabs);
+    if (!secondary.isEmpty()) {
+        m_secondaryTabs->setVisible(true);
+        loadPane(secondary, m_secondaryTabs);
+    }
+
+    const int pAct = root.value(QStringLiteral("primaryActive")).toInt(0);
+    if (pAct >= 0 && pAct < m_primaryTabs->count()) m_primaryTabs->setCurrentIndex(pAct);
+
+    const int sAct = root.value(QStringLiteral("secondaryActive")).toInt(0);
+    if (sAct >= 0 && sAct < m_secondaryTabs->count()) m_secondaryTabs->setCurrentIndex(sAct);
+
+    const bool showSplit = splitOpen && m_secondaryTabs->count() > 0;
+    m_secondaryTabs->setVisible(showSplit);
+    if (m_actDualView) m_actDualView->setChecked(showSplit);
+    m_activePane = m_primaryTabs;
+
+    return loadedCount > 0;
 }
 
 void MainWindow::setupSidebar() {
@@ -165,15 +328,41 @@ void MainWindow::setupSidebar() {
 
     connect(m_treeView, &QTreeView::doubleClicked, this, [this](const QModelIndex& index) {
         if (!m_fsModel->isDir(index)) {
-            openFilePath(m_fsModel->filePath(index), true);
+            openFilePath(m_fsModel->filePath(index), true, activePane());
         }
     });
+}
+
+void MainWindow::setupSearchDock() {
+    m_searchDock = new QDockWidget(QStringLiteral("搜索结果"), this);
+    m_searchDock->setAllowedAreas(Qt::BottomDockWidgetArea | Qt::TopDockWidgetArea);
+
+    auto* container = new QWidget(m_searchDock);
+    auto* layout = new QVBoxLayout(container);
+    layout->setContentsMargins(2, 2, 2, 2);
+    layout->setSpacing(2);
+
+    m_searchSummary = new QLabel(QStringLiteral("暂无搜索结果"), container);
+    m_searchSummary->setStyleSheet(QStringLiteral("padding: 2px 6px; font-weight: bold;"));
+    layout->addWidget(m_searchSummary);
+
+    m_searchTree = new QTreeWidget(container);
+    m_searchTree->setHeaderHidden(true);
+    m_searchTree->setUniformRowHeights(true);
+    layout->addWidget(m_searchTree, 1);
+
+    m_searchDock->setWidget(container);
+    addDockWidget(Qt::BottomDockWidgetArea, m_searchDock);
+    m_searchDock->setVisible(false);
+
+    connect(m_searchTree, &QTreeWidget::itemDoubleClicked, this, &MainWindow::onSearchResultActivated);
+    connect(m_searchTree, &QTreeWidget::itemActivated, this, &MainWindow::onSearchResultActivated);
 }
 
 void MainWindow::setupMenus() {
     // 文件
     QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("文件(&F)"));
-    fileMenu->addAction(QStringLiteral("新建(&N)"), QKeySequence::New, this, [this]() { newTab(false); });
+    fileMenu->addAction(QStringLiteral("新建(&N)"), QKeySequence::New, this, [this]() { newTab(false, activePane()); });
     fileMenu->addAction(QStringLiteral("打开(&O)..."), QKeySequence::Open, this, &MainWindow::openFilesDialog);
     fileMenu->addAction(QStringLiteral("打开文件夹作为工作区..."), this, &MainWindow::openFolderDialog);
     fileMenu->addAction(QStringLiteral("从磁盘重新加载"), this, [this]() {
@@ -184,7 +373,10 @@ void MainWindow::setupMenus() {
     fileMenu->addAction(QStringLiteral("另存为(&A)..."), QKeySequence::SaveAs, this, &MainWindow::saveCurrentTabAs);
     fileMenu->addAction(QStringLiteral("全部保存"), QKeySequence(QStringLiteral("Ctrl+Shift+S")), this, &MainWindow::saveAllTabs);
     fileMenu->addSeparator();
-    fileMenu->addAction(QStringLiteral("关闭(&C)"), QKeySequence::Close, this, [this]() { closeTab(m_tabs->currentIndex()); });
+    fileMenu->addAction(QStringLiteral("关闭(&C)"), QKeySequence::Close, this, [this]() {
+        QTabWidget* p = activePane();
+        closeTabInPane(p, p->currentIndex());
+    });
     fileMenu->addAction(QStringLiteral("全部关闭"), this, &MainWindow::closeAllTabs);
     fileMenu->addAction(QStringLiteral("在文件管理器中显示"), this, [this]() {
         if (auto* ed = currentEditor(); ed && !ed->filePath().isEmpty()) {
@@ -229,6 +421,9 @@ void MainWindow::setupMenus() {
     QMenu* searchMenu = menuBar()->addMenu(QStringLiteral("搜索(&S)"));
     searchMenu->addAction(QStringLiteral("查找(&F)..."), QKeySequence::Find, this, [this]() { openFindDialog(0); });
     searchMenu->addAction(QStringLiteral("替换(&R)..."), QKeySequence::Replace, this, [this]() { openFindDialog(1); });
+    searchMenu->addAction(QStringLiteral("在所有打开文件中查找..."), QKeySequence(QStringLiteral("Ctrl+Shift+F")), this, [this]() {
+        openFindDialog(0);
+    });
     searchMenu->addSeparator();
     searchMenu->addAction(QStringLiteral("查找下一个"), QKeySequence(Qt::Key_F3), this, [this]() {
         handleFindNext(m_findDialog->options());
@@ -241,6 +436,22 @@ void MainWindow::setupMenus() {
 
     // 视图
     QMenu* viewMenu = menuBar()->addMenu(QStringLiteral("视图(&V)"));
+    m_actDualView = viewMenu->addAction(QStringLiteral("双视图分屏"));
+    m_actDualView->setCheckable(true);
+    m_actDualView->setChecked(m_secondaryTabs->isVisible());
+    connect(m_actDualView, &QAction::toggled, this, &MainWindow::toggleDualView);
+
+    m_actSyncScroll = viewMenu->addAction(QStringLiteral("双视图同步滚动"));
+    m_actSyncScroll->setCheckable(true);
+    m_actSyncScroll->setChecked(m_syncScroll);
+    connect(m_actSyncScroll, &QAction::toggled, this, [this](bool checked) {
+        m_syncScroll = checked;
+    });
+
+    viewMenu->addAction(QStringLiteral("对比当前双视图差异"), this, &MainWindow::compareDualViews);
+    viewMenu->addAction(QStringLiteral("清除差异高亮"), this, &MainWindow::clearAllDiffHighlights);
+    viewMenu->addSeparator();
+
     m_actWordWrap = viewMenu->addAction(QStringLiteral("自动换行"));
     m_actWordWrap->setCheckable(true);
     m_actWordWrap->setChecked(m_wordWrap);
@@ -271,6 +482,12 @@ void MainWindow::setupMenus() {
     m_actSidebar->setChecked(false);
     connect(m_actSidebar, &QAction::toggled, m_sidebarDock, &QDockWidget::setVisible);
     connect(m_sidebarDock, &QDockWidget::visibilityChanged, m_actSidebar, &QAction::setChecked);
+
+    m_actSearchDock = viewMenu->addAction(QStringLiteral("搜索结果面板"));
+    m_actSearchDock->setCheckable(true);
+    m_actSearchDock->setChecked(false);
+    connect(m_actSearchDock, &QAction::toggled, m_searchDock, &QDockWidget::setVisible);
+    connect(m_searchDock, &QDockWidget::visibilityChanged, m_actSearchDock, &QAction::setChecked);
 
     viewMenu->addSeparator();
     viewMenu->addAction(QStringLiteral("放大"), QKeySequence::ZoomIn, this, [this]() {
@@ -350,6 +567,13 @@ void MainWindow::setupMenus() {
         m_useSpaces = checked;
         applySettingsToAllEditors();
     });
+    settingsMenu->addSeparator();
+    m_actRestoreSession = settingsMenu->addAction(QStringLiteral("启动时恢复上次会话"));
+    m_actRestoreSession->setCheckable(true);
+    m_actRestoreSession->setChecked(m_restoreSession);
+    connect(m_actRestoreSession, &QAction::toggled, this, [this](bool checked) {
+        m_restoreSession = checked;
+    });
 
     // 帮助
     QMenu* helpMenu = menuBar()->addMenu(QStringLiteral("帮助(&H)"));
@@ -377,18 +601,25 @@ void MainWindow::setupToolbar() {
     tb->setMovable(false);
     tb->setToolButtonStyle(Qt::ToolButtonTextOnly);
 
-    tb->addAction(QStringLiteral("新建"), this, [this]() { newTab(false); });
+    tb->addAction(QStringLiteral("新建"), this, [this]() { newTab(false, activePane()); });
     tb->addAction(QStringLiteral("打开"), this, &MainWindow::openFilesDialog);
     tb->addAction(QStringLiteral("工作区"), this, &MainWindow::openFolderDialog);
     tb->addAction(QStringLiteral("保存"), this, &MainWindow::saveCurrentTab);
     tb->addAction(QStringLiteral("全部保存"), this, &MainWindow::saveAllTabs);
-    tb->addAction(QStringLiteral("关闭"), this, [this]() { closeTab(m_tabs->currentIndex()); });
+    tb->addAction(QStringLiteral("关闭"), this, [this]() {
+        QTabWidget* p = activePane();
+        closeTabInPane(p, p->currentIndex());
+    });
     tb->addSeparator();
     tb->addAction(QStringLiteral("撤销"), this, [this]() { if (auto* e = currentEditor()) e->undo(); });
     tb->addAction(QStringLiteral("重做"), this, [this]() { if (auto* e = currentEditor()) e->redo(); });
     tb->addSeparator();
     tb->addAction(QStringLiteral("查找"), this, [this]() { openFindDialog(0); });
     tb->addAction(QStringLiteral("替换"), this, [this]() { openFindDialog(1); });
+    tb->addSeparator();
+    tb->addAction(m_actDualView);
+    tb->addAction(m_actSyncScroll);
+    tb->addAction(QStringLiteral("对比差异"), this, &MainWindow::compareDualViews);
     tb->addSeparator();
     tb->addAction(m_actWordWrap);
     tb->addAction(m_actWhitespace);
@@ -447,28 +678,259 @@ QIcon MainWindow::floppyIcon(bool dirty) const {
     return QIcon(pm);
 }
 
-CodeEditor* MainWindow::currentEditor() const {
-    return qobject_cast<CodeEditor*>(m_tabs->currentWidget());
-}
-
-CodeEditor* MainWindow::editorAt(int index) const {
-    return qobject_cast<CodeEditor*>(m_tabs->widget(index));
-}
-
-int MainWindow::findTabByPath(const QString& path) const {
-    const QString norm = QFileInfo(path).canonicalFilePath();
-    for (int i = 0; i < m_tabs->count(); ++i) {
-        auto* ed = editorAt(i);
-        if (!ed || ed->filePath().isEmpty()) continue;
-        if (QFileInfo(ed->filePath()).canonicalFilePath() == norm && !norm.isEmpty()) {
-            return i;
-        }
-        if (ed->filePath() == path) return i;
+QTabWidget* MainWindow::activePane() const {
+    if (m_activePane == m_secondaryTabs && m_secondaryTabs->isVisible()) {
+        return m_secondaryTabs;
     }
-    return -1;
+    return m_primaryTabs;
 }
 
-void MainWindow::newTab(bool withWelcome) {
+QTabWidget* MainWindow::otherPane(QTabWidget* pane) const {
+    return (pane == m_primaryTabs) ? m_secondaryTabs : m_primaryTabs;
+}
+
+QVector<CodeEditor*> MainWindow::allEditors() const {
+    QVector<CodeEditor*> list;
+    for (QTabWidget* pane : {m_primaryTabs, m_secondaryTabs}) {
+        for (int i = 0; i < pane->count(); ++i) {
+            if (auto* ed = editorAt(pane, i)) list.append(ed);
+        }
+    }
+    return list;
+}
+
+CodeEditor* MainWindow::currentEditor() const {
+    return qobject_cast<CodeEditor*>(activePane()->currentWidget());
+}
+
+CodeEditor* MainWindow::editorAt(QTabWidget* pane, int index) const {
+    return qobject_cast<CodeEditor*>(pane->widget(index));
+}
+
+bool MainWindow::locateEditor(CodeEditor* ed, QTabWidget** paneOut, int* indexOut) const {
+    for (QTabWidget* pane : {m_primaryTabs, m_secondaryTabs}) {
+        const int idx = pane->indexOf(ed);
+        if (idx >= 0) {
+            if (paneOut) *paneOut = pane;
+            if (indexOut) *indexOut = idx;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MainWindow::findTabByPath(const QString& path, QTabWidget** paneOut, int* indexOut) const {
+    const QString norm = QFileInfo(path).canonicalFilePath();
+    for (QTabWidget* pane : {m_primaryTabs, m_secondaryTabs}) {
+        for (int i = 0; i < pane->count(); ++i) {
+            auto* ed = editorAt(pane, i);
+            if (!ed || ed->filePath().isEmpty()) continue;
+            if ((!norm.isEmpty() && QFileInfo(ed->filePath()).canonicalFilePath() == norm) ||
+                ed->filePath() == path) {
+                if (paneOut) *paneOut = pane;
+                if (indexOut) *indexOut = i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void MainWindow::collapseEmptySecondaryPane() {
+    if (m_secondaryTabs->count() == 0 && m_secondaryTabs->isVisible()) {
+        m_secondaryTabs->setVisible(false);
+        if (m_actDualView) m_actDualView->setChecked(false);
+        m_activePane = m_primaryTabs;
+    }
+    if (m_primaryTabs->count() == 0 && m_secondaryTabs->count() > 0) {
+        // Move secondary tabs back to primary cleanly
+        while (m_secondaryTabs->count() > 0) {
+            auto* ed = editorAt(m_secondaryTabs, 0);
+            const QString text = m_secondaryTabs->tabText(0);
+            const QIcon icon = m_secondaryTabs->tabIcon(0);
+            const QString tip = m_secondaryTabs->tabToolTip(0);
+            m_secondaryTabs->removeTab(0);
+            const int idx = m_primaryTabs->addTab(ed, icon, text);
+            m_primaryTabs->setTabToolTip(idx, tip);
+        }
+        m_secondaryTabs->setVisible(false);
+        if (m_actDualView) m_actDualView->setChecked(false);
+        m_activePane = m_primaryTabs;
+    }
+}
+
+void MainWindow::wireEditorSignals(CodeEditor* ed) {
+    connect(ed, &CodeEditor::dirtyStateChanged, this, [this, ed](bool) {
+        updateTabAppearance(ed);
+        if (ed == currentEditor()) updateWindowTitle();
+    });
+    connect(ed, &CodeEditor::cursorPositionChanged, this, [this, ed]() {
+        if (ed == currentEditor()) updateStatusBar();
+    });
+    connect(ed, &CodeEditor::textChanged, this, [this, ed]() {
+        if (ed == currentEditor()) updateStatusBar();
+    });
+    connect(ed, &CodeEditor::zoomRequested, this, [this](int delta) {
+        m_fontSize = qBound(7, m_fontSize + delta, 32);
+        applySettingsToAllEditors();
+    });
+    connect(ed, &CodeEditor::scrollChanged, this, [this, ed](int value, bool vertical) {
+        syncScrollFrom(ed, value, vertical);
+    });
+}
+
+void MainWindow::syncScrollFrom(CodeEditor* source, int value, bool vertical) {
+    if (!m_syncScroll || m_syncingScroll || !m_secondaryTabs->isVisible()) return;
+    auto* left = qobject_cast<CodeEditor*>(m_primaryTabs->currentWidget());
+    auto* right = qobject_cast<CodeEditor*>(m_secondaryTabs->currentWidget());
+    if (!left || !right) return;
+
+    CodeEditor* target = nullptr;
+    if (source == left) target = right;
+    else if (source == right) target = left;
+    else return;
+
+    m_syncingScroll = true;
+    if (vertical) {
+        target->verticalScrollBar()->setValue(value);
+    } else {
+        target->horizontalScrollBar()->setValue(value);
+    }
+    m_syncingScroll = false;
+}
+
+void MainWindow::toggleDualView(bool enabled) {
+    if (enabled) {
+        m_secondaryTabs->setVisible(true);
+        if (m_secondaryTabs->count() == 0) {
+            if (m_primaryTabs->count() >= 2) {
+                moveTabToOtherView(m_primaryTabs, m_primaryTabs->currentIndex());
+            } else {
+                newTab(false, m_secondaryTabs);
+            }
+        }
+        const int half = qMax(300, width() / 2);
+        m_splitter->setSizes({half, half});
+    } else {
+        while (m_secondaryTabs->count() > 0) {
+            auto* ed = editorAt(m_secondaryTabs, 0);
+            const QString text = m_secondaryTabs->tabText(0);
+            const QIcon icon = m_secondaryTabs->tabIcon(0);
+            const QString tip = m_secondaryTabs->tabToolTip(0);
+            m_secondaryTabs->removeTab(0);
+            const int idx = m_primaryTabs->addTab(ed, icon, text);
+            m_primaryTabs->setTabToolTip(idx, tip);
+        }
+        m_secondaryTabs->setVisible(false);
+        m_activePane = m_primaryTabs;
+        clearAllDiffHighlights();
+    }
+    updateUiForCurrentTab();
+}
+
+void MainWindow::moveTabToOtherView(QTabWidget* sourcePane, int index) {
+    auto* ed = editorAt(sourcePane, index);
+    if (!ed) return;
+    QTabWidget* dest = otherPane(sourcePane);
+    const QString text = sourcePane->tabText(index);
+    const QIcon icon = sourcePane->tabIcon(index);
+    const QString tip = sourcePane->tabToolTip(index);
+
+    sourcePane->removeTab(index);
+    dest->setVisible(true);
+    const int newIdx = dest->addTab(ed, icon, text);
+    dest->setTabToolTip(newIdx, tip);
+    dest->setCurrentIndex(newIdx);
+    m_activePane = dest;
+
+    collapseEmptySecondaryPane();
+    if (m_actDualView) m_actDualView->setChecked(m_secondaryTabs->isVisible());
+    if (m_primaryTabs->count() == 0 && m_secondaryTabs->count() == 0) {
+        newTab(false, m_primaryTabs);
+    }
+    ed->setFocus();
+    updateUiForCurrentTab();
+}
+
+void MainWindow::cloneTabToOtherView(QTabWidget* sourcePane, int index) {
+    auto* ed = editorAt(sourcePane, index);
+    if (!ed) return;
+    QTabWidget* dest = otherPane(sourcePane);
+    dest->setVisible(true);
+    if (m_actDualView) m_actDualView->setChecked(true);
+
+    auto* clone = new CodeEditor(this);
+    clone->setDisplayTitle(ed->displayTitle());
+    clone->setFilePath(ed->filePath());
+    clone->setWordWrapEnabled(m_wordWrap);
+    clone->setShowWhitespace(m_showWhitespace);
+    clone->setShowLineNumbers(m_showLineNumbers);
+    clone->setTabWidthChars(m_tabSize, m_useSpaces);
+    clone->applyTheme(m_darkMode, m_fontSize);
+    clone->setEncoding(ed->encoding(), true);
+    clone->setEol(ed->eol(), true);
+    clone->setLanguageId(ed->languageId());
+    clone->setPlainText(ed->toPlainText());
+    clone->markSaved();
+    wireEditorSignals(clone);
+
+    const int newIdx = dest->addTab(clone, floppyIcon(false), clone->displayTitle());
+    dest->setTabToolTip(newIdx, clone->filePath().isEmpty() ? clone->displayTitle() : clone->filePath());
+    dest->setCurrentIndex(newIdx);
+    m_activePane = dest;
+    clone->setFocus();
+    updateUiForCurrentTab();
+}
+
+void MainWindow::compareDualViews() {
+    if (!m_secondaryTabs->isVisible()) {
+        toggleDualView(true);
+        if (m_actDualView) m_actDualView->setChecked(true);
+    }
+    auto* left = qobject_cast<CodeEditor*>(m_primaryTabs->currentWidget());
+    auto* right = qobject_cast<CodeEditor*>(m_secondaryTabs->currentWidget());
+    if (!left || !right) {
+        statusBar()->showMessage(QStringLiteral("请先在左右双视图中各打开一个文件再对比"), 3000);
+        return;
+    }
+
+    const QStringList lLines = splitLines(left->toPlainText());
+    const QStringList rLines = splitLines(right->toPlainText());
+    const int maxLines = qMax(lLines.size(), rLines.size());
+
+    QSet<int> leftDiff;
+    QSet<int> rightDiff;
+    int diffCount = 0;
+
+    for (int i = 0; i < maxLines; ++i) {
+        const bool hasL = i < lLines.size();
+        const bool hasR = i < rLines.size();
+        if (!hasL || !hasR || lLines.at(i) != rLines.at(i)) {
+            if (hasL) leftDiff.insert(i);
+            if (hasR) rightDiff.insert(i);
+            ++diffCount;
+        }
+    }
+
+    left->setDiffHighlightLines(leftDiff, QColor(0xFF, 0xE6, 0xE6), QColor(0x5A, 0x24, 0x24));
+    right->setDiffHighlightLines(rightDiff, QColor(0xE6, 0xFF, 0xE6), QColor(0x21, 0x4A, 0x28));
+
+    if (diffCount == 0) {
+        QMessageBox::information(this, QStringLiteral("对比结果"), QStringLiteral("左右两个文件的内容完全一致！"));
+    } else {
+        statusBar()->showMessage(QStringLiteral("对比完成：共发现 %1 行差异（已高亮显示）").arg(diffCount), 5000);
+    }
+}
+
+void MainWindow::clearAllDiffHighlights() {
+    for (CodeEditor* ed : allEditors()) {
+        ed->clearDiffHighlights();
+    }
+    statusBar()->showMessage(QStringLiteral("已清除差异高亮"), 2500);
+}
+
+void MainWindow::newTab(bool withWelcome, QTabWidget* targetPane) {
+    QTabWidget* pane = targetPane ? targetPane : activePane();
     auto* ed = new CodeEditor(this);
     const QString title = QStringLiteral("新文件 %1").arg(m_newFileSeq++);
     ed->setDisplayTitle(title);
@@ -487,25 +949,11 @@ void MainWindow::newTab(bool withWelcome) {
         m_isInitialWelcomeTab = false;
     }
 
-    const int idx = m_tabs->addTab(ed, floppyIcon(false), title);
-    m_tabs->setCurrentIndex(idx);
+    wireEditorSignals(ed);
 
-    connect(ed, &CodeEditor::dirtyStateChanged, this, [this, ed](bool) {
-        const int i = m_tabs->indexOf(ed);
-        if (i >= 0) updateTabAppearance(i);
-        if (ed == currentEditor()) updateWindowTitle();
-    });
-    connect(ed, &CodeEditor::cursorPositionChanged, this, [this, ed]() {
-        if (ed == currentEditor()) updateStatusBar();
-    });
-    connect(ed, &CodeEditor::textChanged, this, [this, ed]() {
-        if (ed == currentEditor()) updateStatusBar();
-    });
-    connect(ed, &CodeEditor::zoomRequested, this, [this](int delta) {
-        m_fontSize = qBound(7, m_fontSize + delta, 32);
-        applySettingsToAllEditors();
-    });
-
+    const int idx = pane->addTab(ed, floppyIcon(false), title);
+    pane->setCurrentIndex(idx);
+    m_activePane = pane;
     ed->setFocus();
 }
 
@@ -517,7 +965,7 @@ void MainWindow::openFilesDialog() {
         QStringLiteral("所有文件 (*);;代码与文本 (*.txt *.md *.cpp *.c *.h *.hpp *.py *.js *.ts *.json *.xml *.html *.css *.rs *.go *.java *.sql *.yml *.yaml *.cmake *.sh *.ps1 *.ini)")
     );
     for (const QString& path : paths) {
-        openFilePath(path, true);
+        openFilePath(path, true, activePane());
     }
 }
 
@@ -530,18 +978,21 @@ void MainWindow::openFolderDialog() {
     m_sidebarDock->setVisible(true);
 }
 
-void MainWindow::openFilePath(const QString& filePath, bool replaceWelcomeIfPristine) {
-    const int existing = findTabByPath(filePath);
-    if (existing >= 0) {
-        m_tabs->setCurrentIndex(existing);
-        return;
+CodeEditor* MainWindow::openFilePath(const QString& filePath, bool replaceWelcomeIfPristine, QTabWidget* targetPane) {
+    QTabWidget* existingPane = nullptr;
+    int existingIdx = -1;
+    if (findTabByPath(filePath, &existingPane, &existingIdx)) {
+        existingPane->setCurrentIndex(existingIdx);
+        m_activePane = existingPane;
+        updateUiForCurrentTab();
+        return editorAt(existingPane, existingIdx);
     }
 
     QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly)) {
         QMessageBox::critical(this, QStringLiteral("打开文件失败"),
                               QStringLiteral("无法打开文件：\n%1\n\n%2").arg(filePath, file.errorString()));
-        return;
+        return nullptr;
     }
     const QByteArray bytes = file.readAll();
     file.close();
@@ -552,17 +1003,20 @@ void MainWindow::openFilePath(const QString& filePath, bool replaceWelcomeIfPris
     const QString lfContent = normalizeToLf(decoded);
     const QFileInfo fi(filePath);
 
+    QTabWidget* pane = targetPane ? targetPane : activePane();
     CodeEditor* target = nullptr;
-    if (replaceWelcomeIfPristine && m_isInitialWelcomeTab && m_tabs->count() == 1) {
-        auto* first = editorAt(0);
+    if (replaceWelcomeIfPristine && m_isInitialWelcomeTab &&
+        m_primaryTabs->count() == 1 && m_secondaryTabs->count() == 0) {
+        auto* first = editorAt(m_primaryTabs, 0);
         if (first && first->filePath().isEmpty() && !first->isTabDirty()) {
             target = first;
+            pane = m_primaryTabs;
             m_isInitialWelcomeTab = false;
         }
     }
     if (!target) {
-        newTab(false);
-        target = currentEditor();
+        newTab(false, pane);
+        target = editorAt(pane, pane->currentIndex());
     }
 
     target->setFilePath(filePath);
@@ -573,10 +1027,11 @@ void MainWindow::openFilePath(const QString& filePath, bool replaceWelcomeIfPris
     target->setPlainText(lfContent);
     target->markSaved();
 
-    const int idx = m_tabs->indexOf(target);
-    updateTabAppearance(idx);
-    m_tabs->setCurrentIndex(idx);
+    updateTabAppearance(target);
+    pane->setCurrentWidget(target);
+    m_activePane = pane;
     updateUiForCurrentTab();
+    return target;
 }
 
 bool MainWindow::saveEditor(CodeEditor* editor, bool forceSaveAs) {
@@ -617,7 +1072,7 @@ bool MainWindow::saveEditor(CodeEditor* editor, bool forceSaveAs) {
         editor->setLanguageId(detectLanguageId(fi.fileName()));
     }
     editor->markSaved();
-    updateTabAppearance(m_tabs->indexOf(editor));
+    updateTabAppearance(editor);
     if (editor == currentEditor()) updateUiForCurrentTab();
     return true;
 }
@@ -631,20 +1086,20 @@ bool MainWindow::saveCurrentTabAs() {
 }
 
 void MainWindow::saveAllTabs() {
-    for (int i = 0; i < m_tabs->count(); ++i) {
-        auto* ed = editorAt(i);
-        if (ed && (ed->isTabDirty() || ed->filePath().isEmpty())) {
+    for (CodeEditor* ed : allEditors()) {
+        if (ed->isTabDirty() || ed->filePath().isEmpty()) {
             saveEditor(ed, false);
         }
     }
 }
 
-bool MainWindow::closeTab(int index) {
-    auto* ed = editorAt(index);
+bool MainWindow::closeTabInPane(QTabWidget* pane, int index) {
+    auto* ed = editorAt(pane, index);
     if (!ed) return true;
 
     if (ed->isTabDirty()) {
-        m_tabs->setCurrentIndex(index);
+        pane->setCurrentIndex(index);
+        m_activePane = pane;
         const auto btn = QMessageBox::question(
             this,
             QStringLiteral("保存"),
@@ -656,28 +1111,32 @@ bool MainWindow::closeTab(int index) {
         if (btn == QMessageBox::Yes && !saveEditor(ed, false)) return false;
     }
 
-    m_tabs->removeTab(index);
+    pane->removeTab(index);
     ed->deleteLater();
-    if (m_tabs->count() == 0) {
-        newTab(false);
+    collapseEmptySecondaryPane();
+
+    if (m_primaryTabs->count() == 0 && m_secondaryTabs->count() == 0) {
+        newTab(false, m_primaryTabs);
     }
     updateUiForCurrentTab();
     return true;
 }
 
-void MainWindow::closeOtherTabs(int keepIndex) {
-    auto* keep = editorAt(keepIndex);
+void MainWindow::closeOtherTabsInPane(QTabWidget* pane, int keepIndex) {
+    auto* keep = editorAt(pane, keepIndex);
     if (!keep) return;
-    for (int i = m_tabs->count() - 1; i >= 0; --i) {
-        if (editorAt(i) != keep) {
-            if (!closeTab(i)) return;
+    for (int i = pane->count() - 1; i >= 0; --i) {
+        if (editorAt(pane, i) != keep) {
+            if (!closeTabInPane(pane, i)) return;
         }
     }
 }
 
 void MainWindow::closeAllTabs() {
-    for (int i = m_tabs->count() - 1; i >= 0; --i) {
-        if (!closeTab(i)) return;
+    for (QTabWidget* pane : {m_secondaryTabs, m_primaryTabs}) {
+        for (int i = pane->count() - 1; i >= 0; --i) {
+            if (!closeTabInPane(pane, i)) return;
+        }
     }
 }
 
@@ -819,6 +1278,84 @@ void MainWindow::handleCount(const FindQueryOptions& opts) {
     m_findDialog->setStatusMessage(QStringLiteral("计数：在当前文件中找到 %1 处匹配").arg(count));
 }
 
+void MainWindow::handleFindInAllOpen(const FindQueryOptions& opts) {
+    QString err;
+    const QRegularExpression re = buildRegex(opts, &err);
+    if (!re.isValid()) {
+        m_findDialog->setStatusMessage(err);
+        return;
+    }
+
+    m_searchTree->clear();
+    m_searchHits.clear();
+
+    int totalHits = 0;
+    int matchedFiles = 0;
+
+    for (CodeEditor* ed : allEditors()) {
+        QList<QTreeWidgetItem*> fileChildren;
+        QTextCursor c(ed->document());
+        while (!(c = ed->document()->find(re, c)).isNull()) {
+            const int lineNo = c.blockNumber() + 1;
+            const QString preview = c.block().text().trimmed().left(160);
+            const int hitIndex = static_cast<int>(m_searchHits.size());
+            m_searchHits.append({QPointer<CodeEditor>(ed), c.selectionStart(), c.selectionEnd() - c.selectionStart()});
+
+            auto* child = new QTreeWidgetItem();
+            child->setText(0, QStringLiteral("  第 %1 行: %2").arg(lineNo).arg(preview));
+            child->setData(0, Qt::UserRole, hitIndex);
+            fileChildren.append(child);
+            ++totalHits;
+            if (totalHits > 50000) break;
+        }
+
+        if (!fileChildren.isEmpty()) {
+            ++matchedFiles;
+            const QString label = ed->filePath().isEmpty() ? ed->displayTitle() : ed->filePath();
+            auto* rootItem = new QTreeWidgetItem(m_searchTree);
+            rootItem->setText(0, QStringLiteral("%1 (%2 处命中)").arg(label).arg(fileChildren.size()));
+            rootItem->setData(0, Qt::UserRole, -1);
+            rootItem->addChildren(fileChildren);
+            rootItem->setExpanded(true);
+        }
+        if (totalHits > 50000) break;
+    }
+
+    const QString summary = QStringLiteral("查找 \"%1\"：在 %2 个已打开文件中找到 %3 处命中")
+                                .arg(opts.query)
+                                .arg(matchedFiles)
+                                .arg(totalHits);
+    m_searchSummary->setText(summary);
+    m_findDialog->setStatusMessage(summary);
+    m_searchDock->setVisible(true);
+    m_searchDock->raise();
+}
+
+void MainWindow::onSearchResultActivated(QTreeWidgetItem* item, int /*column*/) {
+    if (!item) return;
+    const QVariant var = item->data(0, Qt::UserRole);
+    if (!var.isValid()) return;
+    const int hitIndex = var.toInt();
+    if (hitIndex < 0 || hitIndex >= m_searchHits.size()) return;
+
+    const SearchHit hit = m_searchHits.at(hitIndex);
+    if (!hit.editor) return;
+
+    QTabWidget* pane = nullptr;
+    int tabIdx = -1;
+    if (!locateEditor(hit.editor.data(), &pane, &tabIdx)) return;
+
+    pane->setCurrentIndex(tabIdx);
+    m_activePane = pane;
+    QTextCursor c = hit.editor->textCursor();
+    c.setPosition(hit.pos);
+    c.setPosition(hit.pos + hit.length, QTextCursor::KeepAnchor);
+    hit.editor->setTextCursor(c);
+    hit.editor->centerCursor();
+    hit.editor->setFocus();
+    updateUiForCurrentTab();
+}
+
 void MainWindow::handleReplace(const FindQueryOptions& opts) {
     auto* ed = currentEditor();
     if (!ed) return;
@@ -897,23 +1434,22 @@ void MainWindow::goToLineDialog() {
 }
 
 void MainWindow::applySettingsToAllEditors() {
-    for (int i = 0; i < m_tabs->count(); ++i) {
-        if (auto* ed = editorAt(i)) {
-            ed->setWordWrapEnabled(m_wordWrap);
-            ed->setShowWhitespace(m_showWhitespace);
-            ed->setShowLineNumbers(m_showLineNumbers);
-            ed->setTabWidthChars(m_tabSize, m_useSpaces);
-            ed->applyTheme(m_darkMode, m_fontSize);
-        }
+    for (CodeEditor* ed : allEditors()) {
+        ed->setWordWrapEnabled(m_wordWrap);
+        ed->setShowWhitespace(m_showWhitespace);
+        ed->setShowLineNumbers(m_showLineNumbers);
+        ed->setTabWidthChars(m_tabSize, m_useSpaces);
+        ed->applyTheme(m_darkMode, m_fontSize);
     }
 }
 
-void MainWindow::updateTabAppearance(int index) {
-    auto* ed = editorAt(index);
-    if (!ed) return;
-    m_tabs->setTabText(index, ed->displayTitle());
-    m_tabs->setTabIcon(index, floppyIcon(ed->isTabDirty()));
-    m_tabs->setTabToolTip(index, ed->filePath().isEmpty() ? ed->displayTitle() : ed->filePath());
+void MainWindow::updateTabAppearance(CodeEditor* ed) {
+    QTabWidget* pane = nullptr;
+    int idx = -1;
+    if (!locateEditor(ed, &pane, &idx)) return;
+    pane->setTabText(idx, ed->displayTitle());
+    pane->setTabIcon(idx, floppyIcon(ed->isTabDirty()));
+    pane->setTabToolTip(idx, ed->filePath().isEmpty() ? ed->displayTitle() : ed->filePath());
 }
 
 void MainWindow::updateStatusBar() {
@@ -944,20 +1480,24 @@ void MainWindow::updateUiForCurrentTab() {
     updateStatusBar();
 }
 
-void MainWindow::showTabContextMenu(const QPoint& pos) {
-    const int idx = m_tabs->tabBar()->tabAt(pos);
+void MainWindow::showTabContextMenu(QTabWidget* pane, const QPoint& pos) {
+    const int idx = pane->tabBar()->tabAt(pos);
     if (idx < 0) return;
-    auto* ed = editorAt(idx);
+    auto* ed = editorAt(pane, idx);
     if (!ed) return;
 
     QMenu menu(this);
-    menu.addAction(QStringLiteral("关闭"), this, [this, idx]() { closeTab(idx); });
-    menu.addAction(QStringLiteral("除此之外全部关闭"), this, [this, idx]() { closeOtherTabs(idx); });
+    menu.addAction(QStringLiteral("关闭"), this, [this, pane, idx]() { closeTabInPane(pane, idx); });
+    menu.addAction(QStringLiteral("除此之外全部关闭"), this, [this, pane, idx]() { closeOtherTabsInPane(pane, idx); });
     menu.addAction(QStringLiteral("全部关闭"), this, &MainWindow::closeAllTabs);
     menu.addSeparator();
+    menu.addAction(QStringLiteral("移动到另一视图"), this, [this, pane, idx]() { moveTabToOtherView(pane, idx); });
+    menu.addAction(QStringLiteral("在另一视图中打开副本"), this, [this, pane, idx]() { cloneTabToOtherView(pane, idx); });
+    menu.addSeparator();
 
-    QAction* actReload = menu.addAction(QStringLiteral("从磁盘重新加载"), this, [this, idx]() {
-        m_tabs->setCurrentIndex(idx);
+    QAction* actReload = menu.addAction(QStringLiteral("从磁盘重新加载"), this, [this, pane, idx]() {
+        pane->setCurrentIndex(idx);
+        m_activePane = pane;
         reloadCurrentFile(EncodingId::Utf8, false);
     });
     actReload->setEnabled(!ed->filePath().isEmpty());
@@ -972,7 +1512,7 @@ void MainWindow::showTabContextMenu(const QPoint& pos) {
     });
     actReveal->setEnabled(!ed->filePath().isEmpty());
 
-    menu.exec(m_tabs->tabBar()->mapToGlobal(pos));
+    menu.exec(pane->tabBar()->mapToGlobal(pos));
 }
 
 void MainWindow::showEolMenu() {
@@ -1020,12 +1560,16 @@ void MainWindow::showEncodingMenu() {
 }
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
-    if (watched == m_tabs->tabBar() && event->type() == QEvent::MouseButtonPress) {
+    if (event->type() == QEvent::MouseButtonPress) {
         auto* me = static_cast<QMouseEvent*>(event);
-        if (me->button() == Qt::MiddleButton) {
-            const int idx = m_tabs->tabBar()->tabAt(me->pos());
+        QTabWidget* pane = nullptr;
+        if (watched == m_primaryTabs->tabBar()) pane = m_primaryTabs;
+        else if (watched == m_secondaryTabs->tabBar()) pane = m_secondaryTabs;
+
+        if (pane && me->button() == Qt::MiddleButton) {
+            const int idx = pane->tabBar()->tabAt(me->pos());
             if (idx >= 0) {
-                closeTab(idx);
+                closeTabInPane(pane, idx);
                 return true;
             }
         }
@@ -1044,7 +1588,7 @@ void MainWindow::dropEvent(QDropEvent* event) {
         if (url.isLocalFile()) {
             const QString path = url.toLocalFile();
             if (QFileInfo(path).isFile()) {
-                openFilePath(path, true);
+                openFilePath(path, true, activePane());
             }
         }
     }
@@ -1052,27 +1596,31 @@ void MainWindow::dropEvent(QDropEvent* event) {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    for (int i = 0; i < m_tabs->count(); ++i) {
-        auto* ed = editorAt(i);
-        if (ed && ed->isTabDirty()) {
-            m_tabs->setCurrentIndex(i);
-            const auto btn = QMessageBox::question(
-                this,
-                QStringLiteral("保存"),
-                QStringLiteral("是否保存文件 \"%1\"？").arg(ed->displayTitle()),
-                QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
-                QMessageBox::Yes
-            );
-            if (btn == QMessageBox::Cancel) {
-                event->ignore();
-                return;
-            }
-            if (btn == QMessageBox::Yes && !saveEditor(ed, false)) {
-                event->ignore();
-                return;
+    for (QTabWidget* pane : {m_primaryTabs, m_secondaryTabs}) {
+        for (int i = 0; i < pane->count(); ++i) {
+            auto* ed = editorAt(pane, i);
+            if (ed && ed->isTabDirty()) {
+                pane->setCurrentIndex(i);
+                m_activePane = pane;
+                const auto btn = QMessageBox::question(
+                    this,
+                    QStringLiteral("保存"),
+                    QStringLiteral("是否保存文件 \"%1\"？").arg(ed->displayTitle()),
+                    QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
+                    QMessageBox::Yes
+                );
+                if (btn == QMessageBox::Cancel) {
+                    event->ignore();
+                    return;
+                }
+                if (btn == QMessageBox::Yes && !saveEditor(ed, false)) {
+                    event->ignore();
+                    return;
+                }
             }
         }
     }
+    saveSession();
     saveSettings();
     event->accept();
 }

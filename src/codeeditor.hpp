@@ -1,6 +1,8 @@
 #pragma once
 
+#include <QColor>
 #include <QPlainTextEdit>
+#include <QSet>
 #include <QString>
 
 #include "encoding.hpp"
@@ -68,10 +70,13 @@ public:
     void deleteCurrentLine();
     void transformSelectionCase(bool upper);
     void trimTrailingWhitespace();
+    void setDiffHighlightLines(const QSet<int>& lines, const QColor& lightColor, const QColor& darkColor);
+    void clearDiffHighlights();
 
 signals:
     void dirtyStateChanged(bool dirty);
     void zoomRequested(int delta);
+    void scrollChanged(int value, bool vertical);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -104,6 +109,9 @@ private:
     bool m_showLineNumbers = true;
     int m_tabWidth = 4;
     bool m_useSpaces = true;
+    QSet<int> m_diffLines;
+    QColor m_diffLightColor;
+    QColor m_diffDarkColor;
 };
 
 } // namespace nppm

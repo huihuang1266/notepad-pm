@@ -16,7 +16,7 @@ FindReplaceDialog::FindReplaceDialog(QWidget* parent)
     : QDialog(parent) {
     setWindowTitle(QStringLiteral("查找 / 替换"));
     setWindowFlag(Qt::Tool, true);
-    resize(480, 235);
+    resize(540, 260);
 
     auto* root = new QVBoxLayout(this);
     root->setContentsMargins(8, 8, 8, 8);
@@ -68,6 +68,7 @@ FindReplaceDialog::FindReplaceDialog(QWidget* parent)
     m_btnFindNext->setDefault(true);
     m_btnFindPrev = new QPushButton(QStringLiteral("查找上一个"), this);
     m_btnCount = new QPushButton(QStringLiteral("计数"), this);
+    m_btnFindAllOpen = new QPushButton(QStringLiteral("在所有打开文件中查找"), this);
     m_btnReplace = new QPushButton(QStringLiteral("替换"), this);
     m_btnReplaceAll = new QPushButton(QStringLiteral("全部替换"), this);
     auto* btnClose = new QPushButton(QStringLiteral("取消"), this);
@@ -75,6 +76,7 @@ FindReplaceDialog::FindReplaceDialog(QWidget* parent)
     btnCol->addWidget(m_btnFindNext);
     btnCol->addWidget(m_btnFindPrev);
     btnCol->addWidget(m_btnCount);
+    btnCol->addWidget(m_btnFindAllOpen);
     btnCol->addWidget(m_btnReplace);
     btnCol->addWidget(m_btnReplaceAll);
     btnCol->addWidget(btnClose);
@@ -97,6 +99,9 @@ FindReplaceDialog::FindReplaceDialog(QWidget* parent)
     connect(m_btnCount, &QPushButton::clicked, this, [this]() {
         emit countRequested(options());
     });
+    connect(m_btnFindAllOpen, &QPushButton::clicked, this, [this]() {
+        emit findInAllOpenRequested(options());
+    });
     connect(m_btnReplace, &QPushButton::clicked, this, [this]() {
         emit replaceRequested(options());
     });
@@ -114,6 +119,7 @@ void FindReplaceDialog::syncModeUi(int tabIndex) {
     m_replaceLabel->setVisible(isReplace);
     m_replaceInput->setVisible(isReplace);
     m_btnCount->setVisible(!isReplace);
+    m_btnFindAllOpen->setVisible(!isReplace);
     m_btnReplace->setVisible(isReplace);
     m_btnReplaceAll->setVisible(isReplace);
 }

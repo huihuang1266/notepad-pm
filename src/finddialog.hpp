@@ -34,6 +34,7 @@ signals:
     void findNextRequested(const nppm::FindQueryOptions& opts);
     void findPrevRequested(const nppm::FindQueryOptions& opts);
     void countRequested(const nppm::FindQueryOptions& opts);
+    void findInAllOpenRequested(const nppm::FindQueryOptions& opts);
     void replaceRequested(const nppm::FindQueryOptions& opts);
     void replaceAllRequested(const nppm::FindQueryOptions& opts);
 
@@ -51,6 +52,7 @@ private:
     QPushButton* m_btnFindNext = nullptr;
     QPushButton* m_btnFindPrev = nullptr;
     QPushButton* m_btnCount = nullptr;
+    QPushButton* m_btnFindAllOpen = nullptr;
     QPushButton* m_btnReplace = nullptr;
     QPushButton* m_btnReplaceAll = nullptr;
 
