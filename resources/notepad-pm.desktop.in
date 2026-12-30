@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=notepad+-
-Comment=Cross-platform native C++ text editor inspired by Notepad++
+Comment=Cross-platform native C++20 / Qt 6 text editor
 Exec=notepad+- %F
 Icon=notepad-pm
 Terminal=false

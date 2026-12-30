@@ -359,8 +359,14 @@ void MainWindow::setupMenus() {
             QStringLiteral("关于 notepad+-"),
             QStringLiteral(
                 "<h3>notepad+- 0.1.0</h3>"
-                "<p>跨平台原生 C++20 / Qt 6 文本编辑器，复刻 Notepad++ 核心体验。</p>"
-                "<p>支持平台：Windows / Linux / macOS</p>"
+                "<p>跨平台原生 C++20 / Qt 6 文本编辑器（Windows / Linux / macOS）。</p>"
+                "<p>本项目源码基于 <b>MIT License</b> 开源。</p>"
+                "<p>本应用动态链接 <b>Qt 6</b>（<code>Qt6::Widgets</code> / <code>Qt6::Core5Compat</code>），"
+                "遵循 <b>LGPLv3</b> 许可。Qt 源码可在 "
+                "<a href=\"https://download.qt.io/official_releases/qt/\">download.qt.io</a> 获取，"
+                "详见安装包内的 <code>THIRD_PARTY_LICENSES.md</code> 与 <code>licenses/</code> 目录。</p>"
+                "<p style=\"color:#666;\"><small>独立声明：notepad+- 为原创实现，不含 Notepad++ 源码或图标，"
+                "与官方 Notepad++ 项目无任何关联、隶属或背书关系。</small></p>"
             )
         );
     });

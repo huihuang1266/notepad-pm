@@ -77,9 +77,25 @@ if(APPLE)
     install(TARGETS notepad_pm
         BUNDLE DESTINATION .
     )
+    install(FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+        "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_LICENSES.md"
+        DESTINATION "notepad+-.app/Contents/Resources"
+    )
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/licenses"
+        DESTINATION "notepad+-.app/Contents/Resources"
+    )
 elseif(WIN32)
     install(TARGETS notepad_pm
         RUNTIME DESTINATION .
+    )
+    install(FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+        "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_LICENSES.md"
+        DESTINATION .
+    )
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/licenses"
+        DESTINATION .
     )
     # Deploy Qt runtime DLLs into the staged install directory for CPack (NSIS/ZIP)
     find_program(WINDEPLOYQT_EXECUTABLE windeployqt HINTS "${Qt6_DIR}/../../../bin")
@@ -110,12 +126,21 @@ else()
         DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/icons/hicolor/256x256/apps"
         RENAME "notepad-pm.png"
     )
+    install(FILES
+        "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE"
+        "${CMAKE_CURRENT_SOURCE_DIR}/THIRD_PARTY_LICENSES.md"
+        DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/notepad-pm"
+    )
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/licenses"
+        DESTINATION "${CMAKE_INSTALL_DATAROOTDIR}/doc/notepad-pm"
+    )
 endif()
 
 # Cross-platform CPack packaging
 set(CPACK_PACKAGE_NAME "notepad+-")
 set(CPACK_PACKAGE_VENDOR "notepad+-")
-set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Cross-platform native C++20 / Qt 6 text editor inspired by Notepad++")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Cross-platform native C++20 / Qt 6 text editor")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_VERSION_MAJOR "${PROJECT_VERSION_MAJOR}")
 set(CPACK_PACKAGE_VERSION_MINOR "${PROJECT_VERSION_MINOR}")
@@ -145,7 +170,11 @@ else()
     set(CPACK_GENERATOR "DEB;TGZ")
     set(CPACK_DEBIAN_PACKAGE_NAME "notepad-pm")
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER "notepad+-")
-    set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6widgets6 | libqt6widgets6t64")
+    if(Qt6Core5Compat_FOUND)
+        set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6widgets6 | libqt6widgets6t64, libqt6core5compat6")
+    else()
+        set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6widgets6 | libqt6widgets6t64")
+    endif()
     set(CPACK_DEBIAN_PACKAGE_SECTION "editors")
 endif()
 

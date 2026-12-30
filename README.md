@@ -76,3 +76,9 @@ notepad+-/
     ├── encoding.hpp / encoding.cpp
     └── styles.hpp
 ```
+
+## 许可与免责声明
+
+- **本项目源码**：采用 [MIT License](LICENSE) 开源（含原创生成的应用图标）。
+- **Qt 6（LGPLv3）**：本软件通过动态链接使用 Qt 6（`Qt6::Widgets` 与可选的 `Qt6::Core5Compat`），遵循 **LGPLv3** 许可。完整的第三方组件说明、Qt 源码获取方式及 LGPLv3/GPLv3 许可文本见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) 与 [licenses/](licenses/) 目录（已配置随三端安装包一并分发）。
+- **非官方声明**：`notepad+-` 为独立编写的原生 C++ 文本编辑器，不包含官方 Notepad++ 的任何源码或图片资源，与官方 Notepad++ 项目无任何关联、隶属或背书关系。
