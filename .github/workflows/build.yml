@@ -24,7 +24,7 @@ jobs:
             qt_arch: linux_gcc_64
             cpack_gen: DEB;TGZ
           - name: macOS arm64
-            os: macos-14
+            os: macos-15
             qt_arch: clang_64
             cpack_gen: DragNDrop
 
