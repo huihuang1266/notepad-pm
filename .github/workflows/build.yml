@@ -1,0 +1,78 @@
+name: Build notepad+- (Windows / Linux / macOS)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            os: windows-latest
+            qt_arch: win64_msvc2022_64
+            cpack_gen: NSIS
+          - name: Linux x64
+            os: ubuntu-24.04
+            qt_arch: linux_gcc_64
+            cpack_gen: DEB;TGZ
+          - name: macOS arm64
+            os: macos-14
+            qt_arch: clang_64
+            cpack_gen: DragNDrop
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: "6.8.1"
+          arch: ${{ matrix.qt_arch }}
+          modules: qt5compat
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libgl1-mesa-dev libxkbcommon-dev
+
+      - name: Install NSIS (Windows)
+        if: runner.os == 'Windows'
+        run: choco install nsis -y
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: |
+          cmake --build build --config Release --parallel
+
+      - name: Deploy Qt libs (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          macdeployqt "build/notepad+-.app" -always-overwrite
+
+      - name: Package with CPack
+        run: |
+          cpack --config build/CPackConfig.cmake -C Release -G "${{ matrix.cpack_gen }}" -B release
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: notepad-pm-${{ matrix.os }}
+          path: |
+            release/*.exe
+            release/*.zip
+            release/*.deb
+            release/*.tar.gz
+            release/*.dmg

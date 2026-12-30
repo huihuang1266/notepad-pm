@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=notepad+-
+Comment=Cross-platform native C++ text editor inspired by Notepad++
+Exec=notepad+- %F
+Icon=notepad-pm
+Terminal=false
+Categories=Utility;TextEditor;Development;
+MimeType=text/plain;text/x-c++src;text/x-python;application/json;text/markdown;
+StartupNotify=true
