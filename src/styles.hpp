@@ -42,14 +42,14 @@ QMenu::separator {
 QToolBar {
     background: #f5f6f7;
     border-bottom: 1px solid #c6c6c6;
-    spacing: 2px;
-    padding: 2px 4px;
+    spacing: 3px;
+    padding: 3px 6px;
 }
 QToolButton {
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 2px;
-    padding: 3px 6px;
+    border-radius: 4px;
+    padding: 4px;
     color: #1a1a1a;
 }
 QToolButton:hover {
@@ -162,14 +162,14 @@ QMenu::separator {
 QToolBar {
     background: #333337;
     border-bottom: 1px solid #3f3f46;
-    spacing: 2px;
-    padding: 2px 4px;
+    spacing: 3px;
+    padding: 3px 6px;
 }
 QToolButton {
     background: transparent;
     border: 1px solid transparent;
-    border-radius: 2px;
-    padding: 3px 6px;
+    border-radius: 4px;
+    padding: 4px;
     color: #e0e0e0;
 }
 QToolButton:hover {

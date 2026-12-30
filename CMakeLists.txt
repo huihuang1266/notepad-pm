@@ -23,6 +23,8 @@ set(APP_SOURCES
     src/highlighter.cpp
     src/codeeditor.hpp
     src/codeeditor.cpp
+    src/icons.hpp
+    src/icons.cpp
     src/finddialog.hpp
     src/finddialog.cpp
     src/mainwindow.hpp

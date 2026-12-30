@@ -111,6 +111,7 @@ private:
     void updateWindowTitle();
 
     QIcon floppyIcon(bool dirty) const;
+    void refreshToolbarIcons();
     QRegularExpression buildRegex(const FindQueryOptions& opts, QString* errorOut) const;
     bool searchInEditor(CodeEditor* editor, const FindQueryOptions& opts, bool backward, QString* statusOut);
     void syncScrollFrom(CodeEditor* source, int value, bool vertical);
@@ -140,6 +141,17 @@ private:
     QLabel* m_sbMode = nullptr;
 
     // Toggleable actions
+    QAction* m_actNew = nullptr;
+    QAction* m_actOpen = nullptr;
+    QAction* m_actWorkspace = nullptr;
+    QAction* m_actSave = nullptr;
+    QAction* m_actSaveAll = nullptr;
+    QAction* m_actClose = nullptr;
+    QAction* m_actUndo = nullptr;
+    QAction* m_actRedo = nullptr;
+    QAction* m_actFind = nullptr;
+    QAction* m_actReplace = nullptr;
+    QAction* m_actCompare = nullptr;
     QAction* m_actWordWrap = nullptr;
     QAction* m_actWhitespace = nullptr;
     QAction* m_actLineNumbers = nullptr;

@@ -32,124 +32,198 @@ function encodePng(width, height, rgba) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
-
+  ihdr[8] = 8;
+  ihdr[9] = 6;
   const stride = width * 4;
   const raw = Buffer.alloc((stride + 1) * height);
   for (let y = 0; y < height; y++) {
-    raw[y * (stride + 1)] = 0; // filter None
+    raw[y * (stride + 1)] = 0;
     rgba.copy(raw, y * (stride + 1) + 1, y * stride, (y + 1) * stride);
   }
   const idat = zlib.deflateSync(raw, { level: 9 });
   return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', idat), pngChunk('IEND', Buffer.alloc(0))]);
 }
 
-function blendPixel(buf, w, h, x, y, r, g, b, a = 1) {
-  if (x < 0 || y < 0 || x >= w || y >= h || a <= 0) return;
-  const idx = (y * w + x) * 4;
-  const sa = Math.min(1, Math.max(0, a));
-  const da = buf[idx + 3] / 255;
-  const oa = sa + da * (1 - sa);
-  if (oa <= 0) return;
-  buf[idx] = Math.round((r * sa + buf[idx] * da * (1 - sa)) / oa);
-  buf[idx + 1] = Math.round((g * sa + buf[idx + 1] * da * (1 - sa)) / oa);
-  buf[idx + 2] = Math.round((b * sa + buf[idx + 2] * da * (1 - sa)) / oa);
-  buf[idx + 3] = Math.round(oa * 255);
+function clamp(v, lo = 0, hi = 1) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-function drawRoundedRect(buf, w, h, x0, y0, rw, rh, rad, colorFn) {
-  for (let y = Math.floor(y0); y < Math.ceil(y0 + rh); y++) {
-    for (let x = Math.floor(x0); x < Math.ceil(x0 + rw); x++) {
-      const cx = Math.min(Math.max(x + 0.5, x0 + rad), x0 + rw - rad);
-      const cy = Math.min(Math.max(y + 0.5, y0 + rad), y0 + rh - rad);
-      const dist = Math.hypot(x + 0.5 - cx, y + 0.5 - cy);
-      if (dist <= rad + 0.5) {
-        const cov = Math.min(1, Math.max(0, rad + 0.5 - dist));
-        const [r, g, b, a] = colorFn(x, y);
-        blendPixel(buf, w, h, x, y, r, g, b, a * cov);
-      }
-    }
-  }
+function smoothstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
+}
+
+/** Signed distance to rounded rectangle centered at (cx, cy) with half-size (hw, hh) and radius r */
+function sdRoundedBox(px, py, cx, cy, hw, hh, r) {
+  const qx = Math.abs(px - cx) - hw + r;
+  const qy = Math.abs(py - cy) - hh + r;
+  const ox = Math.max(qx, 0);
+  const oy = Math.max(qy, 0);
+  return Math.hypot(ox, oy) + Math.min(Math.max(qx, qy), 0) - r;
+}
+
+function blend(dst, idx, r, g, b, a) {
+  const sa = clamp(a);
+  if (sa <= 0) return;
+  const da = dst[idx + 3] / 255;
+  const oa = sa + da * (1 - sa);
+  if (oa <= 0) return;
+  dst[idx] = Math.round((r * sa + dst[idx] * da * (1 - sa)) / oa);
+  dst[idx + 1] = Math.round((g * sa + dst[idx + 1] * da * (1 - sa)) / oa);
+  dst[idx + 2] = Math.round((b * sa + dst[idx + 2] * da * (1 - sa)) / oa);
+  dst[idx + 3] = Math.round(oa * 255);
 }
 
 function renderIcon(size) {
+  // Coordinates normalized in 0..256 logical space
   const buf = Buffer.alloc(size * size * 4, 0);
-  const s = size / 256;
+  const aa = Math.max(0.45, 256 / size * 0.65);
 
-  // Soft drop shadow
-  drawRoundedRect(buf, size, size, 24 * s, 26 * s, 208 * s, 212 * s, 36 * s, () => [0, 0, 0, 0.22]);
+  const cov = (sd) => clamp(0.5 - sd / aa);
 
-  // Iconic fresh green Notepad++ style background
-  drawRoundedRect(buf, size, size, 20 * s, 16 * s, 212 * s, 212 * s, 36 * s, (_x, y) => {
-    const t = y / size;
-    return [
-      Math.round(115 + (68 - 115) * t),
-      Math.round(212 + (168 - 212) * t),
-      Math.round(62 + (36 - 62) * t),
-      1,
-    ];
-  });
+  for (let py = 0; py < size; py++) {
+    const y = ((py + 0.5) / size) * 256;
+    for (let px = 0; px < size; px++) {
+      const x = ((px + 0.5) / size) * 256;
+      const idx = (py * size + px) * 4;
 
-  // Subtle top glossy highlight
-  drawRoundedRect(buf, size, size, 28 * s, 24 * s, 196 * s, 90 * s, 28 * s, (_x, y) => {
-    const t = Math.max(0, 1 - y / (114 * s));
-    return [255, 255, 255, 0.16 * t];
-  });
+      // 1. Soft grounding drop shadow beneath squircle
+      const sdShadow = sdRoundedBox(x, y, 128, 134, 108, 108, 52);
+      if (sdShadow < 18) {
+        const sh = (1 - smoothstep(-6, 18, sdShadow)) * 0.24;
+        blend(buf, idx, 10, 22, 48, sh);
+      }
 
-  // Crisp notepad page inside
-  drawRoundedRect(buf, size, size, 52 * s, 46 * s, 128 * s, 152 * s, 12 * s, () => [252, 253, 250, 1]);
+      // 2. Main modern royal-blue -> teal-cyan gradient squircle
+      const sdBase = sdRoundedBox(x, y, 128, 126, 108, 108, 52);
+      const baseAlpha = cov(sdBase);
+      if (baseAlpha > 0) {
+        const t = clamp((x * 0.55 + y * 0.75) / 310);
+        // Deep royal indigo-blue -> crisp vibrant teal
+        let r = 27 + (14 - 27) * t;
+        let g = 79 + (165 - 79) * t;
+        let b = 201 + (179 - 201) * t;
 
-  // Orange Notepad++ accent header bar on the page (clipped cleanly to page width)
-  drawRoundedRect(buf, size, size, 52 * s, 46 * s, 128 * s, 26 * s, 12 * s, () => [255, 168, 48, 1]);
-  drawRoundedRect(buf, size, size, 52 * s, 60 * s, 128 * s, 12 * s, 0, () => [255, 168, 48, 1]);
+        // Subtle radial glow from top-left
+        const glow = Math.max(0, 1 - Math.hypot(x - 84, y - 62) / 165);
+        r += glow * 26;
+        g += glow * 42;
+        b += glow * 34;
 
-  // Ruled text lines on the page
-  for (let i = 0; i < 4; i++) {
-    const ly = (88 + i * 24) * s;
-    const lw = (i === 3 ? 64 : 92) * s;
-    drawRoundedRect(buf, size, size, 68 * s, ly, lw, 9 * s, 4 * s, () => [145, 162, 178, 0.85]);
-  }
+        // Subtle lower depth vignette
+        const low = smoothstep(140, 240, y) * 0.14;
+        r *= 1 - low;
+        g *= 1 - low;
+        b *= 1 - low;
 
-  // Diagonal pencil graphic
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      // Transform into pencil local coordinates (centered near bottom-right, rotated -45 deg)
-      const dx = (x + 0.5) / s - 168;
-      const dy = (y + 0.5) / s - 134;
-      const u = (dx * 0.7071 - dy * 0.7071); // along pencil
-      const v = (dx * 0.7071 + dy * 0.7071); // across pencil
-
-      // Body: u in [-54, 48], |v| <= 16
-      if (u >= -54 && u <= 48 && Math.abs(v) <= 16.5) {
-        const edge = Math.min(1, 16.5 - Math.abs(v));
-        if (u > 32) {
-          // Pink eraser
-          blendPixel(buf, size, size, x, y, 224, 96, 102, edge);
-        } else if (u > 20) {
-          // Metal ferrule
-          const shade = v < 0 ? 225 : 185;
-          blendPixel(buf, size, size, x, y, shade, shade, shade + 6, edge);
-        } else {
-          // Classic yellow pencil body with subtle shading
-          if (v < -5) blendPixel(buf, size, size, x, y, 255, 220, 72, edge);
-          else if (v < 5) blendPixel(buf, size, size, x, y, 245, 190, 32, edge);
-          else blendPixel(buf, size, size, x, y, 214, 152, 18, edge);
+        // Crisp inner glass border highlight
+        if (sdBase > -3.5) {
+          const rim = smoothstep(-3.5, -0.5, sdBase) * (1 - smoothstep(190, 236, y) * 0.6);
+          r = r + (255 - r) * rim * 0.34;
+          g = g + (255 - g) * rim * 0.34;
+          b = b + (255 - b) * rim * 0.34;
         }
-      } else if (u >= -84 && u < -54) {
-        // Wood cone tapering to tip
-        const t = (u + 84) / 30; // 0 at tip, 1 at base
-        const halfW = 16.5 * t;
-        if (Math.abs(v) <= halfW) {
-          const edge = Math.min(1, halfW - Math.abs(v));
-          if (t < 0.36) {
-            blendPixel(buf, size, size, x, y, 42, 42, 46, edge);
-          } else {
-            blendPixel(buf, size, size, x, y, 232, 196, 148, edge);
+
+        blend(buf, idx, clamp(r, 0, 255), clamp(g, 0, 255), clamp(b, 0, 255), baseAlpha);
+      }
+
+      // 3. Soft shadow under the document sheet
+      const sdDocShadow = sdRoundedBox(x, y, 114, 130, 62, 74, 16);
+      if (sdDocShadow < 16) {
+        const ds = (1 - smoothstep(-2, 16, sdDocShadow)) * 0.28;
+        blend(buf, idx, 8, 28, 60, ds);
+      }
+
+      // 4. Clean white document sheet with subtle folded top-right corner
+      const sdDoc = sdRoundedBox(x, y, 112, 123, 62, 74, 16);
+      const docAlpha = cov(sdDoc);
+      if (docAlpha > 0) {
+        // Clip top-right fold triangle: x + (256 - y) > ... -> line from (142, 49) to (174, 81)
+        const foldCut = (x - 142) - (y - 49);
+        const isMainPage = foldCut <= 0;
+        if (isMainPage) {
+          const pt = clamp((y - 49) / 148);
+          let pr = 255 - pt * 11;
+          let pg = 255 - pt * 8;
+          let pb = 255 - pt * 3;
+          blend(buf, idx, pr, pg, pb, docAlpha);
+
+          // Warm amber-orange top accent stripe (clipped cleanly to page shape)
+          if (y < 76) {
+            const stripeCov = cov(y - 74) * docAlpha;
+            const st = clamp((x - 50) / 124);
+            const sr = 255;
+            const sg = 148 + (182 - 148) * st;
+            const sb = 40 + (62 - 40) * st;
+            blend(buf, idx, sr, sg, sb, stripeCov);
           }
+
+          // Fold crease shadow strictly beneath the bottom-left edge of the corner flap
+          if (x > 134 && y < 94) {
+            const dRight = Math.max(0, 142 - x);
+            const dBelow = Math.max(0, y - 81);
+            const distFromFlap = Math.hypot(dRight, dBelow);
+            if (distFromFlap < 12) {
+              blend(buf, idx, 24, 58, 98, (1 - smoothstep(0, 12, distFromFlap)) * 0.14 * docAlpha);
+            }
+          }
+
+          // Crisp minimalist code lines on the sheet (syntax-inspired hues!)
+          const lines = [
+            { y: 98, x0: 68, w: 30, col: [29, 111, 216] },
+            { y: 98, x0: 104, w: 46, col: [148, 163, 184] },
+            { y: 120, x0: 68, w: 72, col: [100, 116, 139] },
+            { y: 142, x0: 68, w: 44, col: [13, 148, 136] },
+            { y: 164, x0: 68, w: 58, col: [148, 163, 184] },
+          ];
+          for (const ln of lines) {
+            const sdl = sdRoundedBox(x, y, ln.x0 + ln.w / 2, ln.y, ln.w / 2, 5.2, 5.2);
+            const lc = cov(sdl) * docAlpha;
+            if (lc > 0) blend(buf, idx, ln.col[0], ln.col[1], ln.col[2], lc);
+          }
+        }
+      }
+
+      // 4b. Folded corner flap triangle (soft light blue-gray)
+      const sdFlap = sdRoundedBox(x, y, 158, 65, 16, 16, 5);
+      const inFlapTri = (x >= 142 && y <= 81 && (x - 142) - (y - 49) <= 0);
+      // Actually bottom-left half of square [142,174]x[49,81] sits inside the fold
+      if (inFlapTri && cov(sdFlap) > 0) {
+        blend(buf, idx, 219, 234, 254, cov(sdFlap) * docAlpha);
+      }
+
+      // 5. Distinctive modern bottom-right circular "+-" badge (warm amber -> coral gradient)
+      const bx = 180;
+      const by = 176;
+      const br = 44;
+      const sdBadgeShadow = Math.hypot(x - bx, y - (by + 6)) - br;
+      if (sdBadgeShadow < 12) {
+        blend(buf, idx, 6, 18, 42, (1 - smoothstep(-2, 12, sdBadgeShadow)) * 0.34);
+      }
+
+      // White crisp halo ring separating badge from page/background
+      const sdHalo = Math.hypot(x - bx, y - by) - (br + 5.5);
+      const haloCov = cov(sdHalo);
+      if (haloCov > 0) {
+        blend(buf, idx, 255, 255, 255, haloCov * 0.96);
+      }
+
+      const sdBadge = Math.hypot(x - bx, y - by) - br;
+      const badgeCov = cov(sdBadge);
+      if (badgeCov > 0) {
+        const bt = clamp(((x - (bx - br)) * 0.5 + (y - (by - br)) * 0.8) / (br * 2.2));
+        const bgr = 255 - bt * 14;
+        const bgg = 158 - bt * 68;
+        const bgb = 34 + bt * 30;
+        blend(buf, idx, bgr, bgg, bgb, badgeCov);
+
+        // Bold crisp white "+-" glyph inside badge (legible even at 16px!)
+        const sdPlusH = sdRoundedBox(x, y, bx, by - 8, 20, 5.5, 5.5);
+        const sdPlusV = sdRoundedBox(x, y, bx, by - 8, 5.5, 20, 5.5);
+        const sdMinus = sdRoundedBox(x, y, bx, by + 20, 20, 5.5, 5.5);
+        const glyphCov = Math.max(cov(sdPlusH), cov(sdPlusV), cov(sdMinus)) * badgeCov;
+        if (glyphCov > 0) {
+          blend(buf, idx, 255, 255, 255, glyphCov);
         }
       }
     }
@@ -159,33 +233,29 @@ function renderIcon(size) {
 }
 
 function buildIco(pngBuffers) {
-  const count = pngBuffers.length;
   const header = Buffer.alloc(6);
-  header.writeUInt16LE(0, 0); // reserved
-  header.writeUInt16LE(1, 2); // icon type
-  header.writeUInt16LE(count, 4);
+  header.writeUInt16LE(0, 0);
+  header.writeUInt16LE(1, 2);
+  header.writeUInt16LE(pngBuffers.length, 4);
 
-  let offset = 6 + count * 16;
+  let offset = 6 + pngBuffers.length * 16;
   const entries = [];
   for (const { size, data } of pngBuffers) {
     const entry = Buffer.alloc(16);
     entry[0] = size >= 256 ? 0 : size;
     entry[1] = size >= 256 ? 0 : size;
-    entry[2] = 0; // palette
-    entry[3] = 0; // reserved
-    entry.writeUInt16LE(1, 4); // planes
-    entry.writeUInt16LE(32, 6); // bpp
+    entry.writeUInt16LE(1, 4);
+    entry.writeUInt16LE(32, 6);
     entry.writeUInt32LE(data.length, 8);
     entry.writeUInt32LE(offset, 12);
     entries.push(entry);
     offset += data.length;
   }
-
   return Buffer.concat([header, ...entries, ...pngBuffers.map((p) => p.data)]);
 }
 
-const sizes = [16, 32, 48, 64, 128, 256];
+const sizes = [16, 24, 32, 48, 64, 128, 256];
 const pngs = sizes.map((size) => ({ size, data: renderIcon(size) }));
 fs.writeFileSync(path.join(outDir, 'icon.png'), pngs[pngs.length - 1].data);
 fs.writeFileSync(path.join(outDir, 'icon.ico'), buildIco(pngs));
-console.log('Generated build/icon.png and build/icon.ico successfully.');
+console.log('Generated modern resources/icon.png (256x256) and resources/icon.ico (multi-size).');
