@@ -22,6 +22,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QMap>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -382,13 +383,13 @@ bool MainWindow::restoreSession() {
 
             if (!ed) continue;
 
-            if (obj.contains(QStringLiteral("encoding"))) {
+            if (obj.contains(QStringLiteral("encoding")) && isDirty) {
                 const auto enc = static_cast<EncodingId>(obj.value(QStringLiteral("encoding")).toInt(0));
-                if (isCodecAvailable(enc)) ed->setEncoding(enc, !isDirty);
+                if (isCodecAvailable(enc)) ed->setEncoding(enc, false);
             }
-            if (obj.contains(QStringLiteral("eol"))) {
+            if (obj.contains(QStringLiteral("eol")) && isDirty) {
                 const auto eol = static_cast<EolType>(obj.value(QStringLiteral("eol")).toInt(0));
-                ed->setEol(eol, !isDirty);
+                ed->setEol(eol, false);
             }
             const QString langId = obj.value(QStringLiteral("languageId")).toString();
             if (!langId.isEmpty()) ed->setLanguageId(langId);
@@ -636,25 +637,60 @@ void MainWindow::setupMenus() {
         applySettingsToAllEditors();
     });
 
-    // 编码
+    // 编码 (match classic Notepad++ menu: top items reload/interpret directly, bottom items convert)
     m_encodingMenu = menuBar()->addMenu(QStringLiteral("编码(&N)"));
-    for (const auto& info : supportedEncodings()) {
-        QAction* act = m_encodingMenu->addAction(QStringLiteral("转换为 ") + info.label);
+    auto addEncReloadAction = [this](QMenu* target, const EncodingInfo& info) {
+        QAction* act = target->addAction(info.label);
         act->setEnabled(isCodecAvailable(info.id));
         connect(act, &QAction::triggered, this, [this, id = info.id]() {
+            auto* e = currentEditor();
+            if (!e) return;
+            if (!e->filePath().isEmpty()) {
+                reloadCurrentFile(id, true);
+            } else {
+                e->setEncoding(id, false);
+                updateStatusBar();
+            }
+        });
+    };
+
+    for (const auto& info : supportedEncodings()) {
+        if (info.group.isEmpty()) {
+            addEncReloadAction(m_encodingMenu, info);
+        }
+    }
+
+    QMenu* charsetMenu = m_encodingMenu->addMenu(QStringLiteral("编码字符集"));
+    QMap<QString, QMenu*> groupMenus;
+    for (const auto& info : supportedEncodings()) {
+        if (info.group.isEmpty()) continue;
+        QMenu*& gm = groupMenus[info.group];
+        if (!gm) gm = charsetMenu->addMenu(info.group);
+        addEncReloadAction(gm, info);
+    }
+
+    m_encodingMenu->addSeparator();
+    for (const EncodingId id : {EncodingId::Windows1252, EncodingId::Utf8, EncodingId::Utf8Bom, EncodingId::Utf16Be, EncodingId::Utf16Le}) {
+        const auto& info = encodingInfo(id);
+        QAction* act = m_encodingMenu->addAction(QStringLiteral("转为 %1").arg(info.label));
+        act->setEnabled(isCodecAvailable(id));
+        connect(act, &QAction::triggered, this, [this, id]() {
             if (auto* e = currentEditor()) {
                 e->setEncoding(id, false);
                 updateStatusBar();
             }
         });
     }
-    m_encodingMenu->addSeparator();
-    QMenu* reloadEncMenu = m_encodingMenu->addMenu(QStringLiteral("使用编码重新加载"));
+    QMenu* convertMoreMenu = m_encodingMenu->addMenu(QStringLiteral("转为其他编码"));
     for (const auto& info : supportedEncodings()) {
-        QAction* act = reloadEncMenu->addAction(info.label);
+        if (info.group.isEmpty() || info.id == EncodingId::Windows1252) continue;
+        QAction* act = convertMoreMenu->addAction(info.label);
         act->setEnabled(isCodecAvailable(info.id));
         connect(act, &QAction::triggered, this, [this, id = info.id]() {
-            reloadCurrentFile(id, true);
+            if (auto* e = currentEditor()) {
+                e->setEncoding(id, false);
+                updateStatusBar();
+            }
         });
     }
 
@@ -805,7 +841,7 @@ void MainWindow::setupStatusBar() {
 
     m_sbEncoding = new QPushButton(this);
     m_sbEncoding->setFlat(true);
-    m_sbEncoding->setMinimumWidth(96);
+    m_sbEncoding->setMinimumWidth(116);
     connect(m_sbEncoding, &QPushButton::clicked, this, &MainWindow::showEncodingMenu);
 
     m_sbMode = new QLabel(QStringLiteral("INS"), this);
@@ -1694,26 +1730,46 @@ void MainWindow::showEncodingMenu() {
     auto* ed = currentEditor();
     if (!ed) return;
     QMenu menu(this);
-    menu.addSection(QStringLiteral("转换为编码（保存生效）"));
+    if (!ed->filePath().isEmpty()) {
+        menu.addSection(QStringLiteral("以编码重新加载（解决乱码）"));
+        for (const EncodingId id : {EncodingId::Utf8, EncodingId::Utf8Bom, EncodingId::Gbk, EncodingId::Gb18030, EncodingId::Big5, EncodingId::ShiftJis, EncodingId::EucKr, EncodingId::Windows1252}) {
+            const auto& info = encodingInfo(id);
+            QAction* act = menu.addAction(info.label);
+            act->setCheckable(true);
+            act->setChecked(ed->encoding() == id);
+            act->setEnabled(isCodecAvailable(id));
+            connect(act, &QAction::triggered, this, [this, id]() {
+                reloadCurrentFile(id, true);
+            });
+        }
+    }
+    menu.addSection(QStringLiteral("编码字符集（重新加载）"));
+    QMap<QString, QMenu*> groupMenus;
     for (const auto& info : supportedEncodings()) {
-        QAction* act = menu.addAction(info.label);
+        if (info.group.isEmpty()) continue;
+        QMenu*& gm = groupMenus[info.group];
+        if (!gm) gm = menu.addMenu(info.group);
+        QAction* act = gm->addAction(info.label);
         act->setCheckable(true);
         act->setChecked(ed->encoding() == info.id);
+        act->setEnabled(isCodecAvailable(info.id));
+        connect(act, &QAction::triggered, this, [this, ed, id = info.id]() {
+            if (!ed->filePath().isEmpty()) reloadCurrentFile(id, true);
+            else {
+                ed->setEncoding(id, false);
+                updateStatusBar();
+            }
+        });
+    }
+    menu.addSeparator();
+    QMenu* convMenu = menu.addMenu(QStringLiteral("转为编码（保存时生效）"));
+    for (const auto& info : supportedEncodings()) {
+        QAction* act = convMenu->addAction(info.label);
         act->setEnabled(isCodecAvailable(info.id));
         connect(act, &QAction::triggered, this, [this, ed, id = info.id]() {
             ed->setEncoding(id, false);
             updateStatusBar();
         });
-    }
-    if (!ed->filePath().isEmpty()) {
-        menu.addSection(QStringLiteral("使用编码重新加载"));
-        for (const auto& info : supportedEncodings()) {
-            QAction* act = menu.addAction(QStringLiteral("以 %1 重新加载").arg(info.shortLabel));
-            act->setEnabled(isCodecAvailable(info.id));
-            connect(act, &QAction::triggered, this, [this, id = info.id]() {
-                reloadCurrentFile(id, true);
-            });
-        }
     }
     menu.exec(m_sbEncoding->mapToGlobal(QPoint(0, 0)));
 }

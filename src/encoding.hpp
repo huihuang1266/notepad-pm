@@ -17,6 +17,20 @@ enum class EncodingId {
     ShiftJis,
     Windows1252,
     Iso8859_1,
+    // Extended regional character sets (appended to keep session.json compatibility)
+    EucJp,
+    EucKr,
+    Windows1251,
+    Koi8R,
+    Windows1250,
+    Iso8859_2,
+    Windows1253,
+    Windows1254,
+    Windows1255,
+    Windows1256,
+    Windows1257,
+    Windows1258,
+    Windows874,
 };
 
 enum class EolType {
@@ -29,6 +43,7 @@ struct EncodingInfo {
     EncodingId id;
     QString label;
     QString shortLabel;
+    QString group; // Empty for top-level UTF/Unicode/ANSI entries
     const char* codecName;
     bool hasBom;
 };
