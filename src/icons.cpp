@@ -275,6 +275,32 @@ void drawIconShape(QPainter& p, ToolIcon kind, bool darkMode) {
         p.drawLine(QPointF(7.4, 16.6), QPointF(5.6, 18.4));
         break;
     }
+    case ToolIcon::Print: {
+        // Clean desktop printer icon
+        p.drawRect(QRectF(7, 3.5, 10, 5.5));
+        p.setBrush(darkMode ? QColor(0x3A, 0x40, 0x4C) : QColor(0xE8, 0xEE, 0xF5));
+        p.drawRoundedRect(QRectF(3.5, 9, 17, 7.5), 1.8, 1.8);
+        p.setBrush(darkMode ? QColor(0x25, 0x29, 0x32) : QColor(0xFF, 0xFF, 0xFF));
+        p.drawRect(QRectF(7, 13.5, 10, 7));
+        setPenColor(blue, 1.5);
+        p.drawLine(QPointF(9, 16), QPointF(15, 16));
+        p.drawLine(QPointF(9, 18.5), QPointF(13.5, 18.5));
+        break;
+    }
+    case ToolIcon::Rename: {
+        // Text I-beam / pencil rename glyph
+        setPenColor(amber, 1.9);
+        QPainterPath penPath;
+        penPath.moveTo(4.5, 19.5);
+        penPath.lineTo(5.8, 14.5);
+        penPath.lineTo(15.8, 4.5);
+        penPath.lineTo(19.5, 8.2);
+        penPath.lineTo(9.5, 18.2);
+        penPath.closeSubpath();
+        p.drawPath(penPath);
+        p.drawLine(QPointF(13.5, 6.8), QPointF(17.2, 10.5));
+        break;
+    }
     }
 }
 

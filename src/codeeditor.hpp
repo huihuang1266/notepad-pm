@@ -53,6 +53,12 @@ public:
     QString languageId() const { return m_languageId; }
     void setLanguageId(const QString& langId);
 
+    bool isPinned() const { return m_pinned; }
+    void setPinned(bool pinned) { m_pinned = pinned; }
+
+    QColor tabColor() const { return m_tabColor; }
+    void setTabColor(const QColor& color) { m_tabColor = color; }
+
     bool isTabDirty() const;
     void markSaved();
 
@@ -70,6 +76,8 @@ public:
     void deleteCurrentLine();
     void transformSelectionCase(bool upper);
     void trimTrailingWhitespace();
+    void sortLines(bool ascending);
+    void removeDuplicateLines();
     void setDiffHighlightLines(const QSet<int>& lines, const QColor& lightColor, const QColor& darkColor);
     void clearDiffHighlights();
 
@@ -77,6 +85,7 @@ signals:
     void dirtyStateChanged(bool dirty);
     void zoomRequested(int delta);
     void scrollChanged(int value, bool vertical);
+    void overwriteModeChanged(bool overwrite);
 
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -109,6 +118,8 @@ private:
     bool m_showLineNumbers = true;
     int m_tabWidth = 4;
     bool m_useSpaces = true;
+    bool m_pinned = false;
+    QColor m_tabColor;
     QSet<int> m_diffLines;
     QColor m_diffLightColor;
     QColor m_diffDarkColor;

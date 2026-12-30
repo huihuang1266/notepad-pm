@@ -15,6 +15,7 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFileSystemModel>
+#include <QFileSystemWatcher>
 #include <QGuiApplication>
 #include <QHash>
 #include <QInputDialog>
@@ -29,6 +30,9 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPrintDialog>
+#include <QPrinter>
+#include <QProcess>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSet>
@@ -51,25 +55,27 @@
 #include "icons.hpp"
 #include "languages.hpp"
 #include "styles.hpp"
+#include "updater.hpp"
 
 namespace nppm {
 
 namespace {
+
+constexpr int kMaxRecentFiles = 15;
+constexpr int kMaxClosedFiles = 20;
 
 const QString kWelcomeText = QStringLiteral(
     "// 欢迎使用 notepad+-（跨平台原生 C++20 / Qt 6 文本编辑器）\n"
     "//\n"
     "// 核心特性：\n"
     "//   1. 纯原生 C++ 编译，支持 Windows / Linux / macOS，启动快、内存占用低\n"
-    "//   2. 多标签页编辑（橙色顶部激活条、蓝/红软盘保存图标、中键关闭、右键菜单）\n"
-    "//   3. 双视图分屏对比（支持同步滚动与行差异高亮，右键标签可移动/复制至另一视图）\n"
-    "//   4. 文件夹作为工作区侧边栏 & 拖拽文件直接打开\n"
-    "//   5. 多语言语法高亮、行号、当前行高亮、括号匹配、自动缩进\n"
-    "//   6. 查找 / 替换对话框（Ctrl+F / Ctrl+H）：支持正则、计数与【在所有打开文件中查找】\n"
-    "//   7. 编码自动检测、转换与重新加载（UTF-8 / UTF-8-BOM / UTF-16 / GBK / GB18030 / Big5 等）\n"
-    "//   8. 换行符检测与转换（Windows CRLF / Unix LF / Macintosh CR）\n"
-    "//   9. 会话记忆（重启自动恢复上次打开的文件、光标位置、滚动条与分屏状态）\n"
-    "//  10. 浅色 / 深色主题切换、自动换行、显示空白字符、Ctrl+滚轮缩放、跳转到行（Ctrl+G）\n"
+    "//   2. 多标签页编辑（固定标签、标签分组色、只读模式、重命名、移至回收站、恢复关闭标签 Ctrl+Shift+T）\n"
+    "//   3. 双视图分屏对比（支持同步滚动与逐行差异高亮）\n"
+    "//   4. 文件夹作为工作区侧边栏、外部修改检测、拖拽打开与历史打开记录\n"
+    "//   5. 查找 / 替换（Ctrl+F / Ctrl+H）与全部打开文件搜索（Ctrl+Shift+F）\n"
+    "//   6. 完整区域编码字符集（UTF-8 / UTF-16 / GB2312 / GB18030 / Big5 / 日韩欧编码）\n"
+    "//   7. 会话记忆（每 15 秒自动备份未保存草稿，支持会话导入导出）\n"
+    "//   8. 打印支持、行排序/去重、深色/浅色模式与 GitHub Releases 在线更新\n"
     "\n"
     "#include <iostream>\n"
     "\n"
@@ -86,7 +92,9 @@ QStringList splitLines(const QString& text) {
 } // namespace
 
 MainWindow::MainWindow(const QStringList& initialFiles, QWidget* parent)
-    : QMainWindow(parent) {
+    : QMainWindow(parent),
+      m_watcher(new QFileSystemWatcher(this)),
+      m_updater(new Updater(this, this)) {
     setAcceptDrops(true);
     resize(1280, 820);
     setMinimumSize(720, 460);
@@ -126,6 +134,15 @@ MainWindow::MainWindow(const QStringList& initialFiles, QWidget* parent)
         }
     });
 
+    connect(m_watcher, &QFileSystemWatcher::fileChanged, this, &MainWindow::onWatchedFileChanged);
+
+    connect(m_updater, &Updater::installerReadyToLaunch, this, [this](const QString& installerPath) {
+        saveSession();
+        saveSettings();
+        QProcess::startDetached(installerPath, {});
+        qApp->quit();
+    });
+
     m_findDialog = new FindReplaceDialog(this);
     connect(m_findDialog, &FindReplaceDialog::findNextRequested, this, &MainWindow::handleFindNext);
     connect(m_findDialog, &FindReplaceDialog::findPrevRequested, this, &MainWindow::handleFindPrev);
@@ -149,11 +166,16 @@ MainWindow::MainWindow(const QStringList& initialFiles, QWidget* parent)
         newTab(!restored, m_primaryTabs);
     }
 
-    // Periodic silent backup snapshot (every 15s) just like Notepad++
     m_sessionTimer = new QTimer(this);
     m_sessionTimer->setInterval(15000);
     connect(m_sessionTimer, &QTimer::timeout, this, &MainWindow::saveSession);
     m_sessionTimer->start();
+
+    if (m_autoCheckUpdates) {
+        QTimer::singleShot(3500, this, [this]() {
+            m_updater->checkForUpdates(true);
+        });
+    }
 
     updateUiForCurrentTab();
 }
@@ -192,9 +214,12 @@ void MainWindow::loadSettings() {
     m_useSpaces = s.value(QStringLiteral("editor/useSpaces"), true).toBool();
     m_syncScroll = s.value(QStringLiteral("view/syncScroll"), false).toBool();
     m_restoreSession = s.value(QStringLiteral("session/restore"), true).toBool();
+    m_autoCheckUpdates = s.value(QStringLiteral("updates/autoCheck"), true).toBool();
     m_tabSize = s.value(QStringLiteral("editor/tabSize"), 4).toInt();
     m_fontSize = s.value(QStringLiteral("editor/fontSize"), 11).toInt();
     m_workspaceRoot = s.value(QStringLiteral("workspace/root")).toString();
+    m_recentFiles = s.value(QStringLiteral("history/recentFiles")).toStringList();
+    while (m_recentFiles.size() > kMaxRecentFiles) m_recentFiles.removeLast();
 
     const QByteArray geom = s.value(QStringLiteral("window/geometry")).toByteArray();
     if (!geom.isEmpty()) restoreGeometry(geom);
@@ -209,10 +234,105 @@ void MainWindow::saveSettings() {
     s.setValue(QStringLiteral("editor/useSpaces"), m_useSpaces);
     s.setValue(QStringLiteral("view/syncScroll"), m_syncScroll);
     s.setValue(QStringLiteral("session/restore"), m_restoreSession);
+    s.setValue(QStringLiteral("updates/autoCheck"), m_autoCheckUpdates);
     s.setValue(QStringLiteral("editor/tabSize"), m_tabSize);
     s.setValue(QStringLiteral("editor/fontSize"), m_fontSize);
     s.setValue(QStringLiteral("workspace/root"), m_workspaceRoot);
+    s.setValue(QStringLiteral("history/recentFiles"), m_recentFiles);
     s.setValue(QStringLiteral("window/geometry"), saveGeometry());
+}
+
+void MainWindow::addRecentFile(const QString& path) {
+    if (path.isEmpty()) return;
+    const QString clean = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath());
+    m_recentFiles.removeAll(clean);
+    m_recentFiles.removeAll(path);
+    m_recentFiles.prepend(clean);
+    while (m_recentFiles.size() > kMaxRecentFiles) {
+        m_recentFiles.removeLast();
+    }
+    rebuildRecentFilesMenu();
+}
+
+void MainWindow::rebuildRecentFilesMenu() {
+    if (!m_fileMenu || !m_recentInsertBefore) return;
+    for (QAction* old : m_recentActions) {
+        m_fileMenu->removeAction(old);
+        old->deleteLater();
+    }
+    m_recentActions.clear();
+
+    if (m_recentFiles.isEmpty()) {
+        auto* emptyAct = new QAction(QStringLiteral("（暂无历史记录）"), this);
+        emptyAct->setEnabled(false);
+        m_fileMenu->insertAction(m_recentInsertBefore, emptyAct);
+        m_recentActions.append(emptyAct);
+    } else {
+        for (int i = 0; i < m_recentFiles.size(); ++i) {
+            const QString fp = m_recentFiles.at(i);
+            auto* act = new QAction(QStringLiteral("%1: %2").arg(i + 1).arg(fp), this);
+            connect(act, &QAction::triggered, this, [this, fp]() {
+                if (QFileInfo::exists(fp)) {
+                    openFilePath(QDir::fromNativeSeparators(fp), true, activePane());
+                } else {
+                    QMessageBox::warning(this, QStringLiteral("文件不存在"),
+                                         QStringLiteral("找不到文件：\n%1").arg(fp));
+                    m_recentFiles.removeAll(fp);
+                    rebuildRecentFilesMenu();
+                }
+            });
+            m_fileMenu->insertAction(m_recentInsertBefore, act);
+            m_recentActions.append(act);
+        }
+    }
+
+    if (m_actReopenClosed) m_actReopenClosed->setEnabled(!m_closedFiles.isEmpty());
+    if (m_actOpenAllRecent) m_actOpenAllRecent->setEnabled(!m_recentFiles.isEmpty());
+    if (m_actClearRecent) m_actClearRecent->setEnabled(!m_recentFiles.isEmpty());
+}
+
+void MainWindow::watchFilePath(const QString& path) {
+    if (path.isEmpty() || !QFileInfo::exists(path)) return;
+    if (!m_watcher->files().contains(path)) {
+        m_watcher->addPath(path);
+    }
+}
+
+void MainWindow::unwatchFilePath(const QString& path) {
+    if (path.isEmpty()) return;
+    if (m_watcher->files().contains(path)) {
+        m_watcher->removePath(path);
+    }
+}
+
+void MainWindow::onWatchedFileChanged(const QString& path) {
+    if (m_promptingWatcher) return;
+    QTabWidget* pane = nullptr;
+    int idx = -1;
+    if (!findTabByPath(path, &pane, &idx)) return;
+    auto* ed = editorAt(pane, idx);
+    if (!ed) return;
+
+    if (!QFileInfo::exists(path)) {
+        return; // File may have been replaced atomically or deleted
+    }
+    watchFilePath(path);
+
+    m_promptingWatcher = true;
+    const auto btn = QMessageBox::question(
+        this,
+        QStringLiteral("文件已被外部修改"),
+        QStringLiteral("文件 \"%1\" 在外部被其他程序修改。\n是否重新加载最新内容？").arg(ed->displayTitle()),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::Yes
+    );
+    m_promptingWatcher = false;
+
+    if (btn == QMessageBox::Yes) {
+        pane->setCurrentIndex(idx);
+        m_activePane = pane;
+        reloadCurrentFile(ed->encoding(), false);
+    }
 }
 
 QString MainWindow::sessionFilePath() const {
@@ -237,22 +357,20 @@ void MainWindow::cleanupUnusedBackups(const QSet<QString>& usedFiles) {
     }
 }
 
-void MainWindow::saveSession() {
-    if (!m_restoreSession) return;
-
+bool MainWindow::saveSessionToFile(const QString& filePath, bool includeBackups) {
     const QString bDir = backupDirPath();
     QSet<QString> usedBackups;
 
     auto writeBackupSnapshot = [&](CodeEditor* ed, const QString& prefix) -> QString {
-        const QString fileName = QStringLiteral("%1_%2.bak")
-                                     .arg(prefix, QString::number(static_cast<qulonglong>(qHash(ed->filePath().isEmpty() ? ed->displayTitle() : ed->filePath())), 16));
-        QString finalName = fileName;
+        const qulonglong hashVal = static_cast<qulonglong>(
+            qHash(ed->filePath().isEmpty() ? ed->displayTitle() : ed->filePath())
+        );
+        QString finalName = QStringLiteral("%1_%2.bak").arg(prefix, QString::number(hashVal, 16));
         int salt = 1;
         while (usedBackups.contains(finalName)) {
             finalName = QStringLiteral("%1_%2.bak").arg(prefix).arg(salt++);
         }
-        const QString fullPath = bDir + QLatin1Char('/') + finalName;
-        QFile f(fullPath);
+        QFile f(bDir + QLatin1Char('/') + finalName);
         if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
             f.write(ed->toPlainText().toUtf8());
             f.close();
@@ -272,9 +390,9 @@ void MainWindow::saveSession() {
             const bool isDirty = ed->isTabDirty();
             const bool isUntitledWithText = !hasDiskPath && !ed->toPlainText().isEmpty();
 
-            // Skip pristine empty untitled tabs (and skip untouched initial welcome tab)
-            if (!hasDiskPath && !isUntitledWithText) continue;
-            if (!hasDiskPath && m_isInitialWelcomeTab && !isDirty && m_primaryTabs->count() == 1 && m_secondaryTabs->count() == 0) {
+            if (!hasDiskPath && (!includeBackups || !isUntitledWithText)) continue;
+            if (!hasDiskPath && m_isInitialWelcomeTab && !isDirty &&
+                m_primaryTabs->count() == 1 && m_secondaryTabs->count() == 0) {
                 continue;
             }
 
@@ -287,12 +405,14 @@ void MainWindow::saveSession() {
             obj.insert(QStringLiteral("cursorPos"), ed->textCursor().position());
             obj.insert(QStringLiteral("scrollV"), ed->verticalScrollBar()->value());
             obj.insert(QStringLiteral("isDirty"), isDirty);
+            obj.insert(QStringLiteral("pinned"), ed->isPinned());
+            if (ed->tabColor().isValid()) {
+                obj.insert(QStringLiteral("tabColor"), ed->tabColor().name());
+            }
 
-            if (isDirty || !hasDiskPath) {
+            if (includeBackups && (isDirty || !hasDiskPath)) {
                 const QString bak = writeBackupSnapshot(ed, QStringLiteral("%1_%2").arg(paneTag).arg(i));
-                if (!bak.isEmpty()) {
-                    obj.insert(QStringLiteral("backupFile"), bak);
-                }
+                if (!bak.isEmpty()) obj.insert(QStringLiteral("backupFile"), bak);
             }
             arr.append(obj);
         }
@@ -300,7 +420,7 @@ void MainWindow::saveSession() {
     };
 
     QJsonObject root;
-    root.insert(QStringLiteral("version"), 2);
+    root.insert(QStringLiteral("version"), 3);
     root.insert(QStringLiteral("splitOpen"), m_secondaryTabs->isVisible());
     root.insert(QStringLiteral("syncScroll"), m_syncScroll);
     root.insert(QStringLiteral("primaryActive"), m_primaryTabs->currentIndex());
@@ -308,22 +428,40 @@ void MainWindow::saveSession() {
     root.insert(QStringLiteral("primary"), serializePane(m_primaryTabs, QStringLiteral("p")));
     root.insert(QStringLiteral("secondary"), serializePane(m_secondaryTabs, QStringLiteral("s")));
 
-    QFile file(sessionFilePath());
-    if (file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
-        file.close();
-    }
+    QFile file(filePath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    file.close();
 
-    cleanupUnusedBackups(usedBackups);
+    if (includeBackups) {
+        cleanupUnusedBackups(usedBackups);
+    }
+    return true;
 }
 
-bool MainWindow::restoreSession() {
-    QFile file(sessionFilePath());
+void MainWindow::saveSession() {
+    if (!m_restoreSession) return;
+    saveSessionToFile(sessionFilePath(), true);
+}
+
+bool MainWindow::restoreSessionFromFile(const QString& filePath, bool clearExisting) {
+    QFile file(filePath);
     if (!file.open(QIODevice::ReadOnly)) return false;
 
     const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
     file.close();
     if (!doc.isObject()) return false;
+
+    if (clearExisting) {
+        for (QTabWidget* pane : {m_secondaryTabs, m_primaryTabs}) {
+            while (pane->count() > 0) {
+                auto* ed = editorAt(pane, 0);
+                if (ed && !ed->filePath().isEmpty()) unwatchFilePath(ed->filePath());
+                pane->removeTab(0);
+                if (ed) ed->deleteLater();
+            }
+        }
+    }
 
     const QJsonObject root = doc.object();
     const QJsonArray primary = root.value(QStringLiteral("primary")).toArray();
@@ -377,7 +515,6 @@ bool MainWindow::restoreSession() {
                     }
                     ed->setPlainText(backupText);
                     ed->document()->setModified(isDirty);
-                    updateTabAppearance(ed);
                 }
             }
 
@@ -394,14 +531,17 @@ bool MainWindow::restoreSession() {
             const QString langId = obj.value(QStringLiteral("languageId")).toString();
             if (!langId.isEmpty()) ed->setLanguageId(langId);
 
+            ed->setPinned(obj.value(QStringLiteral("pinned")).toBool(false));
+            const QString colorStr = obj.value(QStringLiteral("tabColor")).toString();
+            if (!colorStr.isEmpty()) ed->setTabColor(QColor(colorStr));
+
             const int maxPos = qMax(0, ed->document()->characterCount() - 1);
             const int pos = qBound(0, obj.value(QStringLiteral("cursorPos")).toInt(0), maxPos);
             QTextCursor c = ed->textCursor();
             c.setPosition(pos);
             ed->setTextCursor(c);
+            ed->verticalScrollBar()->setValue(obj.value(QStringLiteral("scrollV")).toInt(0));
 
-            const int scrollV = obj.value(QStringLiteral("scrollV")).toInt(0);
-            ed->verticalScrollBar()->setValue(scrollV);
             updateTabAppearance(ed);
             ++loadedCount;
         }
@@ -425,6 +565,31 @@ bool MainWindow::restoreSession() {
     m_activePane = m_primaryTabs;
 
     return loadedCount > 0;
+}
+
+bool MainWindow::restoreSession() {
+    return restoreSessionFromFile(sessionFilePath(), false);
+}
+
+void MainWindow::importSessionDialog() {
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("读取会话"), {}, QStringLiteral("会话文件 (*.json);;所有文件 (*)")
+    );
+    if (path.isEmpty()) return;
+    if (!restoreSessionFromFile(path, false)) {
+        QMessageBox::warning(this, QStringLiteral("读取会话失败"), QStringLiteral("无法读取或解析会话文件。"));
+    }
+}
+
+void MainWindow::exportSessionDialog() {
+    const QString path = QFileDialog::getSaveFileName(
+        this, QStringLiteral("保存会话"), QStringLiteral("notepad-pm-session.json"),
+        QStringLiteral("会话文件 (*.json);;所有文件 (*)")
+    );
+    if (path.isEmpty()) return;
+    if (!saveSessionToFile(path, false)) {
+        QMessageBox::warning(this, QStringLiteral("保存会话失败"), QStringLiteral("无法写入会话文件。"));
+    }
 }
 
 void MainWindow::setupSidebar() {
@@ -482,32 +647,82 @@ void MainWindow::setupSearchDock() {
     connect(m_searchTree, &QTreeWidget::itemActivated, this, &MainWindow::onSearchResultActivated);
 }
 
+void MainWindow::populateCloseMultipleMenu(QMenu* menu, QTabWidget* pane, int refIndex) {
+    menu->addAction(QStringLiteral("除此之外全部关闭"), this, [this, pane, refIndex]() {
+        closeOtherTabsInPane(pane, refIndex);
+    });
+    menu->addAction(QStringLiteral("关闭左侧所有标签"), this, [this, pane, refIndex]() {
+        closeTabsLeftOf(pane, refIndex);
+    });
+    menu->addAction(QStringLiteral("关闭右侧所有标签"), this, [this, pane, refIndex]() {
+        closeTabsRightOf(pane, refIndex);
+    });
+    menu->addSeparator();
+    menu->addAction(QStringLiteral("关闭所有未修改标签"), this, [this, pane]() {
+        closeUnmodifiedTabsInPane(pane);
+    });
+}
+
 void MainWindow::setupMenus() {
     // 文件
-    QMenu* fileMenu = menuBar()->addMenu(QStringLiteral("文件(&F)"));
-    m_actNew = fileMenu->addAction(QStringLiteral("新建(&N)"), QKeySequence::New, this, [this]() { newTab(false, activePane()); });
-    m_actOpen = fileMenu->addAction(QStringLiteral("打开(&O)..."), QKeySequence::Open, this, &MainWindow::openFilesDialog);
-    m_actWorkspace = fileMenu->addAction(QStringLiteral("打开文件夹作为工作区..."), this, &MainWindow::openFolderDialog);
-    fileMenu->addAction(QStringLiteral("从磁盘重新加载"), this, [this]() {
+    m_fileMenu = menuBar()->addMenu(QStringLiteral("文件(&F)"));
+    m_actNew = m_fileMenu->addAction(QStringLiteral("新建(&N)"), QKeySequence::New, this, [this]() { newTab(false, activePane()); });
+    m_actOpen = m_fileMenu->addAction(QStringLiteral("打开(&O)..."), QKeySequence::Open, this, &MainWindow::openFilesDialog);
+    m_fileMenu->addAction(QStringLiteral("打开所在文件夹"), this, [this]() {
+        if (auto* ed = currentEditor(); ed && !ed->filePath().isEmpty()) revealFolder(ed->filePath());
+    });
+    m_fileMenu->addAction(QStringLiteral("使用默认程序打开"), this, [this]() {
+        if (auto* ed = currentEditor(); ed && !ed->filePath().isEmpty()) openWithDefaultApp(ed->filePath());
+    });
+    m_actWorkspace = m_fileMenu->addAction(QStringLiteral("打开文件夹作为工作区..."), this, &MainWindow::openFolderDialog);
+    m_actReload = m_fileMenu->addAction(QStringLiteral("重新读取文件(&L)"), QKeySequence(QStringLiteral("Ctrl+R")), this, [this]() {
         reloadCurrentFile(EncodingId::Utf8, false);
     });
-    fileMenu->addSeparator();
-    m_actSave = fileMenu->addAction(QStringLiteral("保存(&S)"), QKeySequence::Save, this, &MainWindow::saveCurrentTab);
-    fileMenu->addAction(QStringLiteral("另存为(&A)..."), QKeySequence::SaveAs, this, &MainWindow::saveCurrentTabAs);
-    m_actSaveAll = fileMenu->addAction(QStringLiteral("全部保存"), QKeySequence(QStringLiteral("Ctrl+Shift+S")), this, &MainWindow::saveAllTabs);
-    fileMenu->addSeparator();
-    m_actClose = fileMenu->addAction(QStringLiteral("关闭(&C)"), QKeySequence::Close, this, [this]() {
+    m_fileMenu->addSeparator();
+    m_actSave = m_fileMenu->addAction(QStringLiteral("保存(&S)"), QKeySequence::Save, this, &MainWindow::saveCurrentTab);
+    m_fileMenu->addAction(QStringLiteral("另存为(&A)..."), QKeySequence(QStringLiteral("Ctrl+Alt+S")), this, &MainWindow::saveCurrentTabAs);
+    m_fileMenu->addAction(QStringLiteral("拷贝另存为(&Y)..."), this, [this]() { saveCopyAs(currentEditor()); });
+    m_actSaveAll = m_fileMenu->addAction(QStringLiteral("全部保存(&E)"), QKeySequence(QStringLiteral("Ctrl+Shift+S")), this, &MainWindow::saveAllTabs);
+    m_actRename = m_fileMenu->addAction(QStringLiteral("重命名(&R)..."), this, [this]() { renameEditor(currentEditor()); });
+    m_fileMenu->addSeparator();
+    m_actClose = m_fileMenu->addAction(QStringLiteral("关闭(&C)"), QKeySequence::Close, this, [this]() {
         QTabWidget* p = activePane();
         closeTabInPane(p, p->currentIndex());
     });
-    fileMenu->addAction(QStringLiteral("全部关闭"), this, &MainWindow::closeAllTabs);
-    fileMenu->addAction(QStringLiteral("在文件管理器中显示"), this, [this]() {
-        if (auto* ed = currentEditor(); ed && !ed->filePath().isEmpty()) {
-            QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(ed->filePath()).absolutePath()));
+    m_fileMenu->addAction(QStringLiteral("全部关闭(&E)"), QKeySequence(QStringLiteral("Ctrl+Shift+W")), this, &MainWindow::closeAllTabs);
+    QMenu* closeMultiMenu = m_fileMenu->addMenu(QStringLiteral("关闭多个文档(&M)"));
+    connect(closeMultiMenu, &QMenu::aboutToShow, this, [this, closeMultiMenu]() {
+        closeMultiMenu->clear();
+        QTabWidget* p = activePane();
+        populateCloseMultipleMenu(closeMultiMenu, p, p->currentIndex());
+    });
+    m_fileMenu->addAction(QStringLiteral("从磁盘删除(&B)"), this, [this]() {
+        QTabWidget* p = activePane();
+        moveFileToTrash(p, p->currentIndex());
+    });
+    m_fileMenu->addSeparator();
+    m_fileMenu->addAction(QStringLiteral("读取会话(&I)..."), this, &MainWindow::importSessionDialog);
+    m_fileMenu->addAction(QStringLiteral("保存会话(&I)..."), this, &MainWindow::exportSessionDialog);
+    m_fileMenu->addSeparator();
+    m_actPrint = m_fileMenu->addAction(QStringLiteral("打印(&P)..."), QKeySequence::Print, this, [this]() { printEditor(currentEditor()); });
+    m_fileMenu->addSeparator();
+
+    // Dynamic recent files placeholder anchor
+    m_recentInsertBefore = m_fileMenu->addSeparator();
+    m_actReopenClosed = m_fileMenu->addAction(QStringLiteral("恢复最近一个关闭的文件"), QKeySequence(QStringLiteral("Ctrl+Shift+T")), this, &MainWindow::restoreLastClosedFile);
+    m_actOpenAllRecent = m_fileMenu->addAction(QStringLiteral("打开所有最近的文件"), this, [this]() {
+        const QStringList copy = m_recentFiles;
+        for (const QString& fp : copy) {
+            if (QFileInfo::exists(fp)) openFilePath(QDir::fromNativeSeparators(fp), true, activePane());
         }
     });
-    fileMenu->addSeparator();
-    fileMenu->addAction(QStringLiteral("退出(&X)"), QKeySequence::Quit, this, &QWidget::close);
+    m_actClearRecent = m_fileMenu->addAction(QStringLiteral("清空最近的文件列表"), this, [this]() {
+        m_recentFiles.clear();
+        rebuildRecentFilesMenu();
+    });
+    m_fileMenu->addSeparator();
+    m_fileMenu->addAction(QStringLiteral("退出(&X)"), QKeySequence::Quit, this, &QWidget::close);
+    rebuildRecentFilesMenu();
 
     // 编辑
     QMenu* editMenu = menuBar()->addMenu(QStringLiteral("编辑(&E)"));
@@ -525,10 +740,14 @@ void MainWindow::setupMenus() {
     editMenu->addAction(QStringLiteral("删除当前行"), QKeySequence(QStringLiteral("Ctrl+Shift+K")), this, [this]() {
         if (auto* e = currentEditor()) e->deleteCurrentLine();
     });
+    QMenu* lineOpsMenu = editMenu->addMenu(QStringLiteral("行操作"));
+    lineOpsMenu->addAction(QStringLiteral("升序排列行"), this, [this]() { if (auto* e = currentEditor()) e->sortLines(true); });
+    lineOpsMenu->addAction(QStringLiteral("降序排列行"), this, [this]() { if (auto* e = currentEditor()) e->sortLines(false); });
+    lineOpsMenu->addAction(QStringLiteral("移除重复行"), this, [this]() { if (auto* e = currentEditor()) e->removeDuplicateLines(); });
+    lineOpsMenu->addAction(QStringLiteral("移除行尾空格"), this, [this]() { if (auto* e = currentEditor()) e->trimTrailingWhitespace(); });
     editMenu->addSeparator();
     editMenu->addAction(QStringLiteral("转为大写"), this, [this]() { if (auto* e = currentEditor()) e->transformSelectionCase(true); });
     editMenu->addAction(QStringLiteral("转为小写"), this, [this]() { if (auto* e = currentEditor()) e->transformSelectionCase(false); });
-    editMenu->addAction(QStringLiteral("移除行尾空格"), this, [this]() { if (auto* e = currentEditor()) e->trimTrailingWhitespace(); });
     editMenu->addSeparator();
     QMenu* eolMenu = editMenu->addMenu(QStringLiteral("文档格式转换"));
     for (const EolType eol : {EolType::CRLF, EolType::LF, EolType::CR}) {
@@ -545,6 +764,15 @@ void MainWindow::setupMenus() {
     m_actFind = searchMenu->addAction(QStringLiteral("查找(&F)..."), QKeySequence::Find, this, [this]() { openFindDialog(0); });
     m_actReplace = searchMenu->addAction(QStringLiteral("替换(&R)..."), QKeySequence::Replace, this, [this]() { openFindDialog(1); });
     searchMenu->addAction(QStringLiteral("在所有打开文件中查找..."), QKeySequence(QStringLiteral("Ctrl+Shift+F")), this, [this]() {
+        if (auto* ed = currentEditor()) {
+            const QString sel = ed->textCursor().selectedText();
+            if (!sel.isEmpty() && !sel.contains(QChar::ParagraphSeparator) && !sel.contains(QLatin1Char('\n'))) {
+                FindQueryOptions opts = m_findDialog->options();
+                opts.query = sel;
+                handleFindInAllOpen(opts);
+                return;
+            }
+        }
         openFindDialog(0);
     });
     searchMenu->addSeparator();
@@ -567,9 +795,7 @@ void MainWindow::setupMenus() {
     m_actSyncScroll = viewMenu->addAction(QStringLiteral("双视图同步滚动"));
     m_actSyncScroll->setCheckable(true);
     m_actSyncScroll->setChecked(m_syncScroll);
-    connect(m_actSyncScroll, &QAction::toggled, this, [this](bool checked) {
-        m_syncScroll = checked;
-    });
+    connect(m_actSyncScroll, &QAction::toggled, this, [this](bool checked) { m_syncScroll = checked; });
 
     m_actCompare = viewMenu->addAction(QStringLiteral("对比当前双视图差异"), this, &MainWindow::compareDualViews);
     viewMenu->addAction(QStringLiteral("清除差异高亮"), this, &MainWindow::clearAllDiffHighlights);
@@ -637,7 +863,7 @@ void MainWindow::setupMenus() {
         applySettingsToAllEditors();
     });
 
-    // 编码 (match classic Notepad++ menu: top items reload/interpret directly, bottom items convert)
+    // 编码
     m_encodingMenu = menuBar()->addMenu(QStringLiteral("编码(&N)"));
     auto addEncReloadAction = [this](QMenu* target, const EncodingInfo& info) {
         QAction* act = target->addAction(info.label);
@@ -655,9 +881,7 @@ void MainWindow::setupMenus() {
     };
 
     for (const auto& info : supportedEncodings()) {
-        if (info.group.isEmpty()) {
-            addEncReloadAction(m_encodingMenu, info);
-        }
+        if (info.group.isEmpty()) addEncReloadAction(m_encodingMenu, info);
     }
 
     QMenu* charsetMenu = m_encodingMenu->addMenu(QStringLiteral("编码字符集"));
@@ -730,27 +954,31 @@ void MainWindow::setupMenus() {
     m_actRestoreSession = settingsMenu->addAction(QStringLiteral("启动时恢复上次会话"));
     m_actRestoreSession->setCheckable(true);
     m_actRestoreSession->setChecked(m_restoreSession);
-    connect(m_actRestoreSession, &QAction::toggled, this, [this](bool checked) {
-        m_restoreSession = checked;
-    });
+    connect(m_actRestoreSession, &QAction::toggled, this, [this](bool checked) { m_restoreSession = checked; });
+    m_actAutoCheckUpdates = settingsMenu->addAction(QStringLiteral("启动时自动检查更新"));
+    m_actAutoCheckUpdates->setCheckable(true);
+    m_actAutoCheckUpdates->setChecked(m_autoCheckUpdates);
+    connect(m_actAutoCheckUpdates, &QAction::toggled, this, [this](bool checked) { m_autoCheckUpdates = checked; });
 
     // 帮助
     QMenu* helpMenu = menuBar()->addMenu(QStringLiteral("帮助(&H)"));
+    helpMenu->addAction(QStringLiteral("检查更新..."), this, [this]() { m_updater->checkForUpdates(false); });
+    helpMenu->addSeparator();
     helpMenu->addAction(QStringLiteral("关于 notepad+-"), this, [this]() {
         QMessageBox::about(
             this,
             QStringLiteral("关于 notepad+-"),
             QStringLiteral(
-                "<h3>notepad+- 0.1.0</h3>"
+                "<h3>notepad+- %1</h3>"
                 "<p>跨平台原生 C++20 / Qt 6 文本编辑器（Windows / Linux / macOS）。</p>"
                 "<p>本项目源码基于 <b>MIT License</b> 开源。</p>"
-                "<p>本应用动态链接 <b>Qt 6</b>（<code>Qt6::Widgets</code> / <code>Qt6::Core5Compat</code>），"
-                "遵循 <b>LGPLv3</b> 许可。Qt 源码可在 "
-                "<a href=\"https://download.qt.io/official_releases/qt/\">download.qt.io</a> 获取，"
+                "<p>本应用动态链接 <b>Qt 6</b>（<code>Qt6::Widgets</code> / <code>Qt6::Network</code> / "
+                "<code>Qt6::PrintSupport</code> / <code>Qt6::Core5Compat</code>），遵循 <b>LGPLv3</b> 许可。"
+                "Qt 源码可在 <a href=\"https://download.qt.io/official_releases/qt/\">download.qt.io</a> 获取，"
                 "详见安装包内的 <code>THIRD_PARTY_LICENSES.md</code> 与 <code>licenses/</code> 目录。</p>"
                 "<p style=\"color:#666;\"><small>独立声明：notepad+- 为原创实现，不含 Notepad++ 源码或图标，"
                 "与官方 Notepad++ 项目无任何关联、隶属或背书关系。</small></p>"
-            )
+            ).arg(QCoreApplication::applicationVersion())
         );
     });
 }
@@ -766,6 +994,7 @@ void MainWindow::setupToolbar() {
     m_actWorkspace->setToolTip(QStringLiteral("打开文件夹作为工作区"));
     m_actSave->setToolTip(QStringLiteral("保存 (Ctrl+S)"));
     m_actSaveAll->setToolTip(QStringLiteral("全部保存 (Ctrl+Shift+S)"));
+    m_actPrint->setToolTip(QStringLiteral("打印 (Ctrl+P)"));
     m_actClose->setToolTip(QStringLiteral("关闭当前标签 (Ctrl+W)"));
     m_actUndo->setToolTip(QStringLiteral("撤销 (Ctrl+Z)"));
     m_actRedo->setToolTip(QStringLiteral("重做 (Ctrl+Y)"));
@@ -783,6 +1012,7 @@ void MainWindow::setupToolbar() {
     tb->addAction(m_actWorkspace);
     tb->addAction(m_actSave);
     tb->addAction(m_actSaveAll);
+    tb->addAction(m_actPrint);
     tb->addAction(m_actClose);
     tb->addSeparator();
     tb->addAction(m_actUndo);
@@ -808,6 +1038,8 @@ void MainWindow::refreshToolbarIcons() {
     m_actWorkspace->setIcon(toolIcon(ToolIcon::Workspace, m_darkMode));
     m_actSave->setIcon(toolIcon(ToolIcon::Save, m_darkMode));
     m_actSaveAll->setIcon(toolIcon(ToolIcon::SaveAll, m_darkMode));
+    m_actRename->setIcon(toolIcon(ToolIcon::Rename, m_darkMode));
+    m_actPrint->setIcon(toolIcon(ToolIcon::Print, m_darkMode));
     m_actClose->setIcon(toolIcon(ToolIcon::CloseTab, m_darkMode));
     m_actUndo->setIcon(toolIcon(ToolIcon::Undo, m_darkMode));
     m_actRedo->setIcon(toolIcon(ToolIcon::Redo, m_darkMode));
@@ -844,9 +1076,11 @@ void MainWindow::setupStatusBar() {
     m_sbEncoding->setMinimumWidth(116);
     connect(m_sbEncoding, &QPushButton::clicked, this, &MainWindow::showEncodingMenu);
 
-    m_sbMode = new QLabel(QStringLiteral("INS"), this);
-    m_sbMode->setMinimumWidth(36);
-    m_sbMode->setAlignment(Qt::AlignCenter);
+    m_sbMode = new QPushButton(QStringLiteral("INS"), this);
+    m_sbMode->setFlat(true);
+    m_sbMode->setMinimumWidth(42);
+    m_sbMode->setToolTip(QStringLiteral("点击切换插入/覆盖模式 (Insert)"));
+    connect(m_sbMode, &QPushButton::clicked, this, &MainWindow::toggleOverwriteMode);
 
     statusBar()->addWidget(m_sbLang);
     statusBar()->addWidget(m_sbSize, 1);
@@ -856,13 +1090,18 @@ void MainWindow::setupStatusBar() {
     statusBar()->addPermanentWidget(m_sbMode);
 }
 
-QIcon MainWindow::floppyIcon(bool dirty) const {
+QIcon MainWindow::floppyIcon(bool dirty, bool readOnly, bool pinned, const QColor& tabColor) const {
     QPixmap pm(16, 16);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing, false);
-    const QColor body = dirty ? QColor(0xD9, 0x38, 0x2E) : QColor(0x3A, 0x7B, 0xD5);
-    const QColor edge = dirty ? QColor(0x8F, 0x1F, 0x18) : QColor(0x21, 0x4D, 0x8C);
+
+    QColor body = dirty ? QColor(0xD9, 0x38, 0x2E) : QColor(0x3A, 0x7B, 0xD5);
+    QColor edge = dirty ? QColor(0x8F, 0x1F, 0x18) : QColor(0x21, 0x4D, 0x8C);
+    if (readOnly) {
+        body = QColor(0x8A, 0x8F, 0x99);
+        edge = QColor(0x52, 0x56, 0x5E);
+    }
     p.setPen(edge);
     p.setBrush(body);
     p.drawRect(2, 2, 11, 11);
@@ -870,13 +1109,21 @@ QIcon MainWindow::floppyIcon(bool dirty) const {
     p.drawRect(4, 2, 6, 4);
     p.setBrush(QColor(0xF7, 0xF7, 0xF7));
     p.drawRect(4, 8, 7, 5);
+
+    if (tabColor.isValid()) {
+        p.setPen(Qt::white);
+        p.setBrush(tabColor);
+        p.drawEllipse(QRect(9, 9, 6, 6));
+    } else if (pinned) {
+        p.setPen(Qt::white);
+        p.setBrush(QColor(0xFF, 0xA8, 0x26));
+        p.drawRect(10, 0, 5, 5);
+    }
     return QIcon(pm);
 }
 
 QTabWidget* MainWindow::activePane() const {
-    if (m_activePane == m_secondaryTabs && m_secondaryTabs->isVisible()) {
-        return m_secondaryTabs;
-    }
+    if (m_activePane == m_secondaryTabs && m_secondaryTabs->isVisible()) return m_secondaryTabs;
     return m_primaryTabs;
 }
 
@@ -938,7 +1185,6 @@ void MainWindow::collapseEmptySecondaryPane() {
         m_activePane = m_primaryTabs;
     }
     if (m_primaryTabs->count() == 0 && m_secondaryTabs->count() > 0) {
-        // Move secondary tabs back to primary cleanly
         while (m_secondaryTabs->count() > 0) {
             auto* ed = editorAt(m_secondaryTabs, 0);
             const QString text = m_secondaryTabs->tabText(0);
@@ -957,7 +1203,7 @@ void MainWindow::collapseEmptySecondaryPane() {
 void MainWindow::wireEditorSignals(CodeEditor* ed) {
     connect(ed, &CodeEditor::dirtyStateChanged, this, [this, ed](bool) {
         updateTabAppearance(ed);
-        if (ed == currentEditor()) updateWindowTitle();
+        if (ed == currentEditor()) updateUiForCurrentTab();
     });
     connect(ed, &CodeEditor::cursorPositionChanged, this, [this, ed]() {
         if (ed == currentEditor()) updateStatusBar();
@@ -972,6 +1218,9 @@ void MainWindow::wireEditorSignals(CodeEditor* ed) {
     connect(ed, &CodeEditor::scrollChanged, this, [this, ed](int value, bool vertical) {
         syncScrollFrom(ed, value, vertical);
     });
+    connect(ed, &CodeEditor::overwriteModeChanged, this, [this, ed](bool) {
+        if (ed == currentEditor()) updateStatusBar();
+    });
 }
 
 void MainWindow::syncScrollFrom(CodeEditor* source, int value, bool vertical) {
@@ -980,17 +1229,12 @@ void MainWindow::syncScrollFrom(CodeEditor* source, int value, bool vertical) {
     auto* right = qobject_cast<CodeEditor*>(m_secondaryTabs->currentWidget());
     if (!left || !right) return;
 
-    CodeEditor* target = nullptr;
-    if (source == left) target = right;
-    else if (source == right) target = left;
-    else return;
+    CodeEditor* target = (source == left) ? right : (source == right ? left : nullptr);
+    if (!target) return;
 
     m_syncingScroll = true;
-    if (vertical) {
-        target->verticalScrollBar()->setValue(value);
-    } else {
-        target->horizontalScrollBar()->setValue(value);
-    }
+    if (vertical) target->verticalScrollBar()->setValue(value);
+    else target->horizontalScrollBar()->setValue(value);
     m_syncingScroll = false;
 }
 
@@ -1069,12 +1313,29 @@ void MainWindow::cloneTabToOtherView(QTabWidget* sourcePane, int index) {
     clone->markSaved();
     wireEditorSignals(clone);
 
-    const int newIdx = dest->addTab(clone, floppyIcon(false), clone->displayTitle());
+    const int newIdx = dest->addTab(clone, floppyIcon(false, false, false, {}), clone->displayTitle());
     dest->setTabToolTip(newIdx, clone->filePath().isEmpty() ? clone->displayTitle() : clone->filePath());
     dest->setCurrentIndex(newIdx);
     m_activePane = dest;
     clone->setFocus();
     updateUiForCurrentTab();
+}
+
+void MainWindow::togglePinTab(QTabWidget* pane, int index) {
+    auto* ed = editorAt(pane, index);
+    if (!ed) return;
+    const bool newPinned = !ed->isPinned();
+    ed->setPinned(newPinned);
+
+    if (newPinned) {
+        int insertPos = 0;
+        for (int i = 0; i < pane->count(); ++i) {
+            auto* other = editorAt(pane, i);
+            if (other && other != ed && other->isPinned()) ++insertPos;
+        }
+        if (index != insertPos) pane->tabBar()->moveTab(index, insertPos);
+    }
+    updateTabAppearance(ed);
 }
 
 void MainWindow::compareDualViews() {
@@ -1118,9 +1379,7 @@ void MainWindow::compareDualViews() {
 }
 
 void MainWindow::clearAllDiffHighlights() {
-    for (CodeEditor* ed : allEditors()) {
-        ed->clearDiffHighlights();
-    }
+    for (CodeEditor* ed : allEditors()) ed->clearDiffHighlights();
     statusBar()->showMessage(QStringLiteral("已清除差异高亮"), 2500);
 }
 
@@ -1146,7 +1405,7 @@ void MainWindow::newTab(bool withWelcome, QTabWidget* targetPane) {
 
     wireEditorSignals(ed);
 
-    const int idx = pane->addTab(ed, floppyIcon(false), title);
+    const int idx = pane->addTab(ed, floppyIcon(false, false, false, {}), title);
     pane->setCurrentIndex(idx);
     m_activePane = pane;
     ed->setFocus();
@@ -1222,6 +1481,8 @@ CodeEditor* MainWindow::openFilePath(const QString& filePath, bool replaceWelcom
     target->setPlainText(lfContent);
     target->markSaved();
 
+    watchFilePath(filePath);
+    addRecentFile(filePath);
     updateTabAppearance(target);
     pane->setCurrentWidget(target);
     m_activePane = pane;
@@ -1231,7 +1492,8 @@ CodeEditor* MainWindow::openFilePath(const QString& filePath, bool replaceWelcom
 
 bool MainWindow::saveEditor(CodeEditor* editor, bool forceSaveAs) {
     if (!editor) return false;
-    QString targetPath = editor->filePath();
+    const QString oldPath = editor->filePath();
+    QString targetPath = oldPath;
     if (targetPath.isEmpty() || forceSaveAs) {
         const QString suggested = targetPath.isEmpty() ? editor->displayTitle() + QStringLiteral(".txt") : targetPath;
         targetPath = QFileDialog::getSaveFileName(
@@ -1243,16 +1505,21 @@ bool MainWindow::saveEditor(CodeEditor* editor, bool forceSaveAs) {
         if (targetPath.isEmpty()) return false;
     }
 
+    unwatchFilePath(oldPath);
+    unwatchFilePath(targetPath);
+
     const QString withEol = applyEol(editor->toPlainText(), editor->eol());
     const QByteArray bytes = encodeString(withEol, editor->encoding());
 
     QFile file(targetPath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        watchFilePath(oldPath);
         QMessageBox::critical(this, QStringLiteral("保存失败"),
                               QStringLiteral("无法保存文件：\n%1\n\n%2").arg(targetPath, file.errorString()));
         return false;
     }
     if (file.write(bytes) != bytes.size()) {
+        watchFilePath(oldPath);
         QMessageBox::critical(this, QStringLiteral("保存失败"),
                               QStringLiteral("写入文件时出错：\n%1").arg(file.errorString()));
         return false;
@@ -1260,16 +1527,128 @@ bool MainWindow::saveEditor(CodeEditor* editor, bool forceSaveAs) {
     file.close();
 
     const QFileInfo fi(targetPath);
-    const bool renamed = (editor->filePath() != targetPath);
+    const bool renamed = (oldPath != targetPath);
     editor->setFilePath(targetPath);
     editor->setDisplayTitle(fi.fileName());
     if (renamed) {
         editor->setLanguageId(detectLanguageId(fi.fileName()));
     }
     editor->markSaved();
+    watchFilePath(targetPath);
+    addRecentFile(targetPath);
     updateTabAppearance(editor);
     if (editor == currentEditor()) updateUiForCurrentTab();
     return true;
+}
+
+bool MainWindow::saveCopyAs(CodeEditor* editor) {
+    if (!editor) return false;
+    const QString suggested = editor->filePath().isEmpty()
+                                  ? editor->displayTitle() + QStringLiteral(".txt")
+                                  : editor->filePath();
+    const QString targetPath = QFileDialog::getSaveFileName(
+        this, QStringLiteral("拷贝另存为"), suggested, QStringLiteral("所有文件 (*);;文本文件 (*.txt)")
+    );
+    if (targetPath.isEmpty()) return false;
+
+    const QByteArray bytes = encodeString(applyEol(editor->toPlainText(), editor->eol()), editor->encoding());
+    QFile file(targetPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) || file.write(bytes) != bytes.size()) {
+        QMessageBox::critical(this, QStringLiteral("拷贝另存为失败"), file.errorString());
+        return false;
+    }
+    file.close();
+    return true;
+}
+
+void MainWindow::renameEditor(CodeEditor* editor) {
+    if (!editor) return;
+
+    if (editor->filePath().isEmpty()) {
+        bool ok = false;
+        const QString newTitle = QInputDialog::getText(
+            this, QStringLiteral("重命名标签"), QStringLiteral("新的标签名称："),
+            QLineEdit::Normal, editor->displayTitle(), &ok
+        ).trimmed();
+        if (ok && !newTitle.isEmpty()) {
+            editor->setDisplayTitle(newTitle);
+            updateTabAppearance(editor);
+            if (editor == currentEditor()) updateUiForCurrentTab();
+        }
+        return;
+    }
+
+    const QFileInfo fi(editor->filePath());
+    bool ok = false;
+    const QString newName = QInputDialog::getText(
+        this, QStringLiteral("重命名文件"), QStringLiteral("新的文件名："),
+        QLineEdit::Normal, fi.fileName(), &ok
+    ).trimmed();
+    if (!ok || newName.isEmpty() || newName == fi.fileName()) return;
+
+    const QString newPath = fi.dir().filePath(newName);
+    if (QFileInfo::exists(newPath)) {
+        QMessageBox::warning(this, QStringLiteral("重命名失败"), QStringLiteral("目标文件已存在：\n%1").arg(newPath));
+        return;
+    }
+
+    unwatchFilePath(editor->filePath());
+    if (!QFile::rename(editor->filePath(), newPath)) {
+        watchFilePath(editor->filePath());
+        QMessageBox::critical(this, QStringLiteral("重命名失败"), QStringLiteral("无法重命名文件：\n%1").arg(newPath));
+        return;
+    }
+
+    editor->setFilePath(newPath);
+    editor->setDisplayTitle(QFileInfo(newPath).fileName());
+    editor->setLanguageId(detectLanguageId(editor->displayTitle()));
+    watchFilePath(newPath);
+    addRecentFile(newPath);
+    updateTabAppearance(editor);
+    if (editor == currentEditor()) updateUiForCurrentTab();
+}
+
+void MainWindow::moveFileToTrash(QTabWidget* pane, int index) {
+    auto* ed = editorAt(pane, index);
+    if (!ed || ed->filePath().isEmpty()) return;
+
+    const QString fp = ed->filePath();
+    const auto btn = QMessageBox::warning(
+        this,
+        QStringLiteral("移至回收站"),
+        QStringLiteral("确定要将以下文件移至回收站吗？\n\n%1").arg(fp),
+        QMessageBox::Yes | QMessageBox::No,
+        QMessageBox::No
+    );
+    if (btn != QMessageBox::Yes) return;
+
+    unwatchFilePath(fp);
+    if (!QFile::moveToTrash(fp)) {
+        watchFilePath(fp);
+        QMessageBox::critical(this, QStringLiteral("删除失败"), QStringLiteral("无法将文件移至回收站：\n%1").arg(fp));
+        return;
+    }
+
+    ed->markSaved();
+    closeTabInPane(pane, index, true);
+}
+
+void MainWindow::printEditor(CodeEditor* editor) {
+    if (!editor) return;
+    QPrinter printer(QPrinter::HighResolution);
+    QPrintDialog dlg(&printer, this);
+    dlg.setWindowTitle(QStringLiteral("打印 - %1").arg(editor->displayTitle()));
+    if (dlg.exec() == QDialog::Accepted) {
+        editor->print(&printer);
+    }
+}
+
+void MainWindow::openWithDefaultApp(const QString& filePath) {
+    QDesktopServices::openUrl(QUrl::fromLocalFile(filePath));
+}
+
+void MainWindow::revealFolder(const QString& filePath) {
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(filePath).absolutePath()));
 }
 
 bool MainWindow::saveCurrentTab() {
@@ -1282,15 +1661,17 @@ bool MainWindow::saveCurrentTabAs() {
 
 void MainWindow::saveAllTabs() {
     for (CodeEditor* ed : allEditors()) {
-        if (ed->isTabDirty() || ed->filePath().isEmpty()) {
-            saveEditor(ed, false);
-        }
+        if (ed->isTabDirty() || ed->filePath().isEmpty()) saveEditor(ed, false);
     }
 }
 
-bool MainWindow::closeTabInPane(QTabWidget* pane, int index) {
+bool MainWindow::closeTabInPane(QTabWidget* pane, int index, bool forceIfPinned) {
     auto* ed = editorAt(pane, index);
     if (!ed) return true;
+    if (ed->isPinned() && !forceIfPinned) {
+        statusBar()->showMessage(QStringLiteral("标签 \"%1\" 已固定，请先取消固定后再关闭").arg(ed->displayTitle()), 2500);
+        return false;
+    }
 
     if (ed->isTabDirty()) {
         pane->setCurrentIndex(index);
@@ -1304,6 +1685,15 @@ bool MainWindow::closeTabInPane(QTabWidget* pane, int index) {
         );
         if (btn == QMessageBox::Cancel) return false;
         if (btn == QMessageBox::Yes && !saveEditor(ed, false)) return false;
+    }
+
+    if (!ed->filePath().isEmpty()) {
+        const QString fp = ed->filePath();
+        unwatchFilePath(fp);
+        m_closedFiles.removeAll(fp);
+        m_closedFiles.prepend(fp);
+        while (m_closedFiles.size() > kMaxClosedFiles) m_closedFiles.removeLast();
+        if (m_actReopenClosed) m_actReopenClosed->setEnabled(true);
     }
 
     pane->removeTab(index);
@@ -1321,7 +1711,35 @@ void MainWindow::closeOtherTabsInPane(QTabWidget* pane, int keepIndex) {
     auto* keep = editorAt(pane, keepIndex);
     if (!keep) return;
     for (int i = pane->count() - 1; i >= 0; --i) {
-        if (editorAt(pane, i) != keep) {
+        auto* ed = editorAt(pane, i);
+        if (ed && ed != keep && !ed->isPinned()) {
+            if (!closeTabInPane(pane, i)) return;
+        }
+    }
+}
+
+void MainWindow::closeTabsLeftOf(QTabWidget* pane, int index) {
+    for (int i = index - 1; i >= 0; --i) {
+        auto* ed = editorAt(pane, i);
+        if (ed && !ed->isPinned()) {
+            if (!closeTabInPane(pane, i)) return;
+        }
+    }
+}
+
+void MainWindow::closeTabsRightOf(QTabWidget* pane, int index) {
+    for (int i = pane->count() - 1; i > index; --i) {
+        auto* ed = editorAt(pane, i);
+        if (ed && !ed->isPinned()) {
+            if (!closeTabInPane(pane, i)) return;
+        }
+    }
+}
+
+void MainWindow::closeUnmodifiedTabsInPane(QTabWidget* pane) {
+    for (int i = pane->count() - 1; i >= 0; --i) {
+        auto* ed = editorAt(pane, i);
+        if (ed && !ed->isPinned() && !ed->isTabDirty()) {
             if (!closeTabInPane(pane, i)) return;
         }
     }
@@ -1330,7 +1748,21 @@ void MainWindow::closeOtherTabsInPane(QTabWidget* pane, int keepIndex) {
 void MainWindow::closeAllTabs() {
     for (QTabWidget* pane : {m_secondaryTabs, m_primaryTabs}) {
         for (int i = pane->count() - 1; i >= 0; --i) {
-            if (!closeTabInPane(pane, i)) return;
+            auto* ed = editorAt(pane, i);
+            if (ed && !ed->isPinned()) {
+                if (!closeTabInPane(pane, i)) return;
+            }
+        }
+    }
+}
+
+void MainWindow::restoreLastClosedFile() {
+    while (!m_closedFiles.isEmpty()) {
+        const QString fp = m_closedFiles.takeFirst();
+        if (m_actReopenClosed) m_actReopenClosed->setEnabled(!m_closedFiles.isEmpty());
+        if (QFileInfo::exists(fp)) {
+            openFilePath(fp, true, activePane());
+            return;
         }
     }
 }
@@ -1373,9 +1805,7 @@ void MainWindow::openFindDialog(int mode) {
     QString sel;
     if (auto* ed = currentEditor()) {
         sel = ed->textCursor().selectedText();
-        if (sel.contains(QChar::ParagraphSeparator) || sel.contains(QLatin1Char('\n'))) {
-            sel.clear();
-        }
+        if (sel.contains(QChar::ParagraphSeparator) || sel.contains(QLatin1Char('\n'))) sel.clear();
     }
     m_findDialog->openMode(mode, sel);
 }
@@ -1386,9 +1816,7 @@ QRegularExpression MainWindow::buildRegex(const FindQueryOptions& opts, QString*
         return {};
     }
     QString pattern = opts.regex ? opts.query : QRegularExpression::escape(opts.query);
-    if (opts.wholeWord) {
-        pattern = QStringLiteral("\\b(?:%1)\\b").arg(pattern);
-    }
+    if (opts.wholeWord) pattern = QStringLiteral("\\b(?:%1)\\b").arg(pattern);
     QRegularExpression::PatternOptions flags = QRegularExpression::NoPatternOption;
     if (!opts.matchCase) flags |= QRegularExpression::CaseInsensitiveOption;
 
@@ -1425,19 +1853,14 @@ bool MainWindow::searchInEditor(CodeEditor* editor, const FindQueryOptions& opts
     }
     editor->setTextCursor(found);
     editor->centerCursor();
-    if (statusOut) {
-        *statusOut = QStringLiteral("第 %1 行找到匹配").arg(found.blockNumber() + 1);
-    }
+    if (statusOut) *statusOut = QStringLiteral("第 %1 行找到匹配").arg(found.blockNumber() + 1);
     return true;
 }
 
 void MainWindow::handleFindNext(const FindQueryOptions& opts) {
     auto* ed = currentEditor();
     if (!ed) return;
-    if (opts.query.isEmpty()) {
-        openFindDialog(0);
-        return;
-    }
+    if (opts.query.isEmpty()) { openFindDialog(0); return; }
     QString msg;
     searchInEditor(ed, opts, false, &msg);
     m_findDialog->setStatusMessage(msg);
@@ -1446,10 +1869,7 @@ void MainWindow::handleFindNext(const FindQueryOptions& opts) {
 void MainWindow::handleFindPrev(const FindQueryOptions& opts) {
     auto* ed = currentEditor();
     if (!ed) return;
-    if (opts.query.isEmpty()) {
-        openFindDialog(0);
-        return;
-    }
+    if (opts.query.isEmpty()) { openFindDialog(0); return; }
     QString msg;
     searchInEditor(ed, opts, true, &msg);
     m_findDialog->setStatusMessage(msg);
@@ -1460,10 +1880,7 @@ void MainWindow::handleCount(const FindQueryOptions& opts) {
     if (!ed) return;
     QString err;
     const QRegularExpression re = buildRegex(opts, &err);
-    if (!re.isValid()) {
-        m_findDialog->setStatusMessage(err);
-        return;
-    }
+    if (!re.isValid()) { m_findDialog->setStatusMessage(err); return; }
     int count = 0;
     QTextCursor c(ed->document());
     while (!(c = ed->document()->find(re, c)).isNull()) {
@@ -1476,14 +1893,10 @@ void MainWindow::handleCount(const FindQueryOptions& opts) {
 void MainWindow::handleFindInAllOpen(const FindQueryOptions& opts) {
     QString err;
     const QRegularExpression re = buildRegex(opts, &err);
-    if (!re.isValid()) {
-        m_findDialog->setStatusMessage(err);
-        return;
-    }
+    if (!re.isValid()) { m_findDialog->setStatusMessage(err); return; }
 
     m_searchTree->clear();
     m_searchHits.clear();
-
     int totalHits = 0;
     int matchedFiles = 0;
 
@@ -1517,9 +1930,7 @@ void MainWindow::handleFindInAllOpen(const FindQueryOptions& opts) {
     }
 
     const QString summary = QStringLiteral("查找 \"%1\"：在 %2 个已打开文件中找到 %3 处命中")
-                                .arg(opts.query)
-                                .arg(matchedFiles)
-                                .arg(totalHits);
+                                .arg(opts.query).arg(matchedFiles).arg(totalHits);
     m_searchSummary->setText(summary);
     m_findDialog->setStatusMessage(summary);
     m_searchDock->setVisible(true);
@@ -1556,10 +1967,7 @@ void MainWindow::handleReplace(const FindQueryOptions& opts) {
     if (!ed) return;
     QString err;
     const QRegularExpression re = buildRegex(opts, &err);
-    if (!re.isValid()) {
-        m_findDialog->setStatusMessage(err);
-        return;
-    }
+    if (!re.isValid()) { m_findDialog->setStatusMessage(err); return; }
     QTextCursor c = ed->textCursor();
     if (c.hasSelection()) {
         const QString sel = c.selectedText();
@@ -1574,11 +1982,8 @@ void MainWindow::handleReplace(const FindQueryOptions& opts) {
         }
     }
     QString msg;
-    if (searchInEditor(ed, opts, false, &msg)) {
-        m_findDialog->setStatusMessage(QStringLiteral("已替换 1 处并定位到下一处"));
-    } else {
-        m_findDialog->setStatusMessage(QStringLiteral("已替换完成，无更多匹配"));
-    }
+    if (searchInEditor(ed, opts, false, &msg)) m_findDialog->setStatusMessage(QStringLiteral("已替换 1 处并定位到下一处"));
+    else m_findDialog->setStatusMessage(QStringLiteral("已替换完成，无更多匹配"));
 }
 
 void MainWindow::handleReplaceAll(const FindQueryOptions& opts) {
@@ -1586,10 +1991,7 @@ void MainWindow::handleReplaceAll(const FindQueryOptions& opts) {
     if (!ed) return;
     QString err;
     const QRegularExpression re = buildRegex(opts, &err);
-    if (!re.isValid()) {
-        m_findDialog->setStatusMessage(err);
-        return;
-    }
+    if (!re.isValid()) { m_findDialog->setStatusMessage(err); return; }
     int count = 0;
     QTextCursor c(ed->document());
     c.beginEditBlock();
@@ -1616,14 +2018,8 @@ void MainWindow::goToLineDialog() {
     const int maxLine = qMax(1, ed->document()->blockCount());
     bool ok = false;
     const int line = QInputDialog::getInt(
-        this,
-        QStringLiteral("跳转到行"),
-        QStringLiteral("目标行号 (1 - %1):").arg(maxLine),
-        ed->textCursor().blockNumber() + 1,
-        1,
-        maxLine,
-        1,
-        &ok
+        this, QStringLiteral("跳转到行"), QStringLiteral("目标行号 (1 - %1):").arg(maxLine),
+        ed->textCursor().blockNumber() + 1, 1, maxLine, 1, &ok
     );
     if (ok) ed->goToLine(line);
 }
@@ -1642,9 +2038,15 @@ void MainWindow::updateTabAppearance(CodeEditor* ed) {
     QTabWidget* pane = nullptr;
     int idx = -1;
     if (!locateEditor(ed, &pane, &idx)) return;
-    pane->setTabText(idx, ed->displayTitle());
-    pane->setTabIcon(idx, floppyIcon(ed->isTabDirty()));
+    const QString prefix = ed->isPinned() ? QStringLiteral("📌 ") : QString();
+    pane->setTabText(idx, prefix + ed->displayTitle());
+    pane->setTabIcon(idx, floppyIcon(ed->isTabDirty(), ed->isReadOnly(), ed->isPinned(), ed->tabColor()));
     pane->setTabToolTip(idx, ed->filePath().isEmpty() ? ed->displayTitle() : ed->filePath());
+    if (ed->tabColor().isValid()) {
+        pane->tabBar()->setTabTextColor(idx, ed->tabColor());
+    } else {
+        pane->tabBar()->setTabTextColor(idx, QColor());
+    }
 }
 
 void MainWindow::updateStatusBar() {
@@ -1657,6 +2059,15 @@ void MainWindow::updateStatusBar() {
                          .arg(s.line).arg(s.col).arg(s.pos).arg(s.selLength).arg(s.selLines));
     m_sbEol->setText(eolLabel(ed->eol()));
     m_sbEncoding->setText(encodingInfo(ed->encoding()).shortLabel);
+    if (ed->isReadOnly()) m_sbMode->setText(QStringLiteral("RO"));
+    else m_sbMode->setText(ed->overwriteMode() ? QStringLiteral("OVR") : QStringLiteral("INS"));
+}
+
+void MainWindow::toggleOverwriteMode() {
+    auto* ed = currentEditor();
+    if (!ed || ed->isReadOnly()) return;
+    ed->setOverwriteMode(!ed->overwriteMode());
+    updateStatusBar();
 }
 
 void MainWindow::updateWindowTitle() {
@@ -1666,13 +2077,18 @@ void MainWindow::updateWindowTitle() {
         return;
     }
     const QString star = ed->isTabDirty() ? QStringLiteral("*") : QString();
+    const QString ro = ed->isReadOnly() ? QStringLiteral(" [只读]") : QString();
     const QString name = ed->filePath().isEmpty() ? ed->displayTitle() : ed->filePath();
-    setWindowTitle(QStringLiteral("%1%2 - notepad+-").arg(star, name));
+    setWindowTitle(QStringLiteral("%1%2%3 - notepad+-").arg(star, name, ro));
 }
 
 void MainWindow::updateUiForCurrentTab() {
     updateWindowTitle();
     updateStatusBar();
+    auto* ed = currentEditor();
+    const bool hasFile = (ed && !ed->filePath().isEmpty());
+    if (m_actSave) m_actSave->setEnabled(ed && (ed->isTabDirty() || !hasFile));
+    if (m_actReload) m_actReload->setEnabled(hasFile);
 }
 
 void MainWindow::showTabContextMenu(QTabWidget* pane, const QPoint& pos) {
@@ -1680,32 +2096,91 @@ void MainWindow::showTabContextMenu(QTabWidget* pane, const QPoint& pos) {
     if (idx < 0) return;
     auto* ed = editorAt(pane, idx);
     if (!ed) return;
+    const bool hasFile = !ed->filePath().isEmpty();
 
     QMenu menu(this);
-    menu.addAction(QStringLiteral("关闭"), this, [this, pane, idx]() { closeTabInPane(pane, idx); });
-    menu.addAction(QStringLiteral("除此之外全部关闭"), this, [this, pane, idx]() { closeOtherTabsInPane(pane, idx); });
-    menu.addAction(QStringLiteral("全部关闭"), this, &MainWindow::closeAllTabs);
-    menu.addSeparator();
-    menu.addAction(QStringLiteral("移动到另一视图"), this, [this, pane, idx]() { moveTabToOtherView(pane, idx); });
-    menu.addAction(QStringLiteral("在另一视图中打开副本"), this, [this, pane, idx]() { cloneTabToOtherView(pane, idx); });
+    QAction* actClose = menu.addAction(QStringLiteral("关闭"), this, [this, pane, idx]() { closeTabInPane(pane, idx); });
+    actClose->setEnabled(!ed->isPinned());
+
+    QMenu* closeMulti = menu.addMenu(QStringLiteral("关闭多个标签页"));
+    populateCloseMultipleMenu(closeMulti, pane, idx);
+
+    menu.addAction(ed->isPinned() ? QStringLiteral("取消固定标签页") : QStringLiteral("固定标签页"),
+                   this, [this, pane, idx]() { togglePinTab(pane, idx); });
     menu.addSeparator();
 
-    QAction* actReload = menu.addAction(QStringLiteral("从磁盘重新加载"), this, [this, pane, idx]() {
+    QAction* actSave = menu.addAction(QStringLiteral("保存"), this, [this, ed]() { saveEditor(ed, false); });
+    actSave->setEnabled(ed->isTabDirty() || !hasFile);
+    menu.addAction(QStringLiteral("另存为..."), this, [this, ed]() { saveEditor(ed, true); });
+
+    QMenu* openTo = menu.addMenu(QStringLiteral("打开至"));
+    openTo->setEnabled(hasFile);
+    openTo->addAction(QStringLiteral("打开所在文件夹"), this, [this, ed]() { revealFolder(ed->filePath()); });
+    openTo->addAction(QStringLiteral("使用默认程序打开"), this, [this, ed]() { openWithDefaultApp(ed->filePath()); });
+
+    menu.addAction(QStringLiteral("重命名..."), this, [this, ed]() { renameEditor(ed); });
+
+    QAction* actTrash = menu.addAction(QStringLiteral("移至回收站"), this, [this, pane, idx]() { moveFileToTrash(pane, idx); });
+    actTrash->setEnabled(hasFile);
+
+    QAction* actReload = menu.addAction(QStringLiteral("重新加载"), this, [this, pane, idx]() {
         pane->setCurrentIndex(idx);
         m_activePane = pane;
         reloadCurrentFile(EncodingId::Utf8, false);
     });
-    actReload->setEnabled(!ed->filePath().isEmpty());
+    actReload->setEnabled(hasFile);
 
-    QAction* actCopyPath = menu.addAction(QStringLiteral("复制完整路径"), this, [ed]() {
-        QGuiApplication::clipboard()->setText(ed->filePath());
-    });
-    actCopyPath->setEnabled(!ed->filePath().isEmpty());
+    menu.addAction(QStringLiteral("打印..."), this, [this, ed]() { printEditor(ed); });
+    menu.addSeparator();
 
-    QAction* actReveal = menu.addAction(QStringLiteral("在文件管理器中显示"), this, [ed]() {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(ed->filePath()).absolutePath()));
+    QAction* actRO = menu.addAction(QStringLiteral("设置为只读（仅本程序中）"));
+    actRO->setCheckable(true);
+    actRO->setChecked(ed->isReadOnly());
+    connect(actRO, &QAction::toggled, this, [this, ed](bool checked) {
+        ed->setReadOnly(checked);
+        updateTabAppearance(ed);
+        if (ed == currentEditor()) updateUiForCurrentTab();
     });
-    actReveal->setEnabled(!ed->filePath().isEmpty());
+    menu.addSeparator();
+
+    QMenu* copyMenu = menu.addMenu(QStringLiteral("复制到剪贴板"));
+    copyMenu->setEnabled(hasFile);
+    copyMenu->addAction(QStringLiteral("完整路径"), this, [ed]() {
+        QGuiApplication::clipboard()->setText(QDir::toNativeSeparators(ed->filePath()));
+    });
+    copyMenu->addAction(QStringLiteral("文件名"), this, [ed]() {
+        QGuiApplication::clipboard()->setText(QFileInfo(ed->filePath()).fileName());
+    });
+    copyMenu->addAction(QStringLiteral("所在目录路径"), this, [ed]() {
+        QGuiApplication::clipboard()->setText(QDir::toNativeSeparators(QFileInfo(ed->filePath()).absolutePath()));
+    });
+
+    QMenu* moveMenu = menu.addMenu(QStringLiteral("移动文档"));
+    moveMenu->addAction(QStringLiteral("移动到另一视图"), this, [this, pane, idx]() { moveTabToOtherView(pane, idx); });
+    moveMenu->addAction(QStringLiteral("在另一视图中打开副本"), this, [this, pane, idx]() { cloneTabToOtherView(pane, idx); });
+
+    QMenu* colorMenu = menu.addMenu(QStringLiteral("设置标签颜色"));
+    const QList<QPair<QString, QColor>> palette = {
+        {QStringLiteral("红色"), QColor(0xD9, 0x38, 0x2E)},
+        {QStringLiteral("橙色"), QColor(0xE6, 0x7E, 0x22)},
+        {QStringLiteral("黄色"), QColor(0xCA, 0x9B, 0x0A)},
+        {QStringLiteral("绿色"), QColor(0x1E, 0x8E, 0x3E)},
+        {QStringLiteral("蓝色"), QColor(0x1D, 0x6F, 0xD8)},
+        {QStringLiteral("紫色"), QColor(0x7E, 0x3A, 0xF2)},
+    };
+    for (const auto& entry : palette) {
+        QPixmap dot(12, 12);
+        dot.fill(entry.second);
+        colorMenu->addAction(QIcon(dot), entry.first, this, [this, ed, c = entry.second]() {
+            ed->setTabColor(c);
+            updateTabAppearance(ed);
+        });
+    }
+    colorMenu->addSeparator();
+    colorMenu->addAction(QStringLiteral("清除颜色"), this, [this, ed]() {
+        ed->setTabColor(QColor());
+        updateTabAppearance(ed);
+    });
 
     menu.exec(pane->tabBar()->mapToGlobal(pos));
 }
@@ -1738,9 +2213,7 @@ void MainWindow::showEncodingMenu() {
             act->setCheckable(true);
             act->setChecked(ed->encoding() == id);
             act->setEnabled(isCodecAvailable(id));
-            connect(act, &QAction::triggered, this, [this, id]() {
-                reloadCurrentFile(id, true);
-            });
+            connect(act, &QAction::triggered, this, [this, id]() { reloadCurrentFile(id, true); });
         }
     }
     menu.addSection(QStringLiteral("编码字符集（重新加载）"));
@@ -1793,26 +2266,20 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void MainWindow::dragEnterEvent(QDragEnterEvent* event) {
-    if (event->mimeData()->hasUrls()) {
-        event->acceptProposedAction();
-    }
+    if (event->mimeData()->hasUrls()) event->acceptProposedAction();
 }
 
 void MainWindow::dropEvent(QDropEvent* event) {
     for (const QUrl& url : event->mimeData()->urls()) {
         if (url.isLocalFile()) {
             const QString path = url.toLocalFile();
-            if (QFileInfo(path).isFile()) {
-                openFilePath(path, true, activePane());
-            }
+            if (QFileInfo(path).isFile()) openFilePath(path, true, activePane());
         }
     }
     event->acceptProposedAction();
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
-    // Authentic Notepad++ behavior: when session restore is enabled, silently snapshot
-    // all open tabs (including unsaved scratch tabs & dirty edits) without nagging on exit.
     if (!m_restoreSession) {
         for (QTabWidget* pane : {m_primaryTabs, m_secondaryTabs}) {
             for (int i = 0; i < pane->count(); ++i) {
@@ -1827,14 +2294,8 @@ void MainWindow::closeEvent(QCloseEvent* event) {
                         QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel,
                         QMessageBox::Yes
                     );
-                    if (btn == QMessageBox::Cancel) {
-                        event->ignore();
-                        return;
-                    }
-                    if (btn == QMessageBox::Yes && !saveEditor(ed, false)) {
-                        event->ignore();
-                        return;
-                    }
+                    if (btn == QMessageBox::Cancel) { event->ignore(); return; }
+                    if (btn == QMessageBox::Yes && !saveEditor(ed, false)) { event->ignore(); return; }
                 }
             }
         }

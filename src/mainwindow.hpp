@@ -3,7 +3,9 @@
 #include <QMainWindow>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 
 #include "encoding.hpp"
@@ -13,6 +15,7 @@ class QAction;
 class QActionGroup;
 class QDockWidget;
 class QFileSystemModel;
+class QFileSystemWatcher;
 class QLabel;
 class QMenu;
 class QPushButton;
@@ -26,6 +29,7 @@ class QTreeWidgetItem;
 namespace nppm {
 
 class CodeEditor;
+class Updater;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -45,16 +49,32 @@ private slots:
     void openFolderDialog();
     bool saveCurrentTab();
     bool saveCurrentTabAs();
+    bool saveCopyAs(CodeEditor* editor = nullptr);
     void saveAllTabs();
-    bool closeTabInPane(QTabWidget* pane, int index);
+    void renameEditor(CodeEditor* editor);
+    void moveFileToTrash(QTabWidget* pane, int index);
+    void printEditor(CodeEditor* editor);
+    void openWithDefaultApp(const QString& filePath);
+    void revealFolder(const QString& filePath);
+
+    bool closeTabInPane(QTabWidget* pane, int index, bool forceIfPinned = false);
     void closeOtherTabsInPane(QTabWidget* pane, int keepIndex);
+    void closeTabsLeftOf(QTabWidget* pane, int index);
+    void closeTabsRightOf(QTabWidget* pane, int index);
+    void closeUnmodifiedTabsInPane(QTabWidget* pane);
     void closeAllTabs();
+    void restoreLastClosedFile();
     void reloadCurrentFile(EncodingId forcedEncoding, bool useForced);
+
+    // Session import/export
+    void importSessionDialog();
+    void exportSessionDialog();
 
     // Dual view & diff
     void toggleDualView(bool enabled);
     void moveTabToOtherView(QTabWidget* sourcePane, int index);
     void cloneTabToOtherView(QTabWidget* sourcePane, int index);
+    void togglePinTab(QTabWidget* pane, int index);
     void compareDualViews();
     void clearAllDiffHighlights();
 
@@ -69,10 +89,14 @@ private slots:
     void goToLineDialog();
     void onSearchResultActivated(QTreeWidgetItem* item, int column);
 
+    // External change watcher
+    void onWatchedFileChanged(const QString& path);
+
     void updateUiForCurrentTab();
     void showTabContextMenu(QTabWidget* pane, const QPoint& pos);
     void showEolMenu();
     void showEncodingMenu();
+    void toggleOverwriteMode();
 
 private:
     struct SearchHit {
@@ -88,11 +112,18 @@ private:
     void setupStatusBar();
     QTabWidget* createTabPane();
     void wireEditorSignals(CodeEditor* ed);
+    void rebuildRecentFilesMenu();
+    void addRecentFile(const QString& path);
+    void watchFilePath(const QString& path);
+    void unwatchFilePath(const QString& path);
+    void populateCloseMultipleMenu(QMenu* menu, QTabWidget* pane, int refIndex);
 
     void loadSettings();
     void saveSettings();
     void saveSession();
     bool restoreSession();
+    bool saveSessionToFile(const QString& filePath, bool includeBackups);
+    bool restoreSessionFromFile(const QString& filePath, bool clearExisting);
     QString sessionFilePath() const;
     QString backupDirPath() const;
     void cleanupUnusedBackups(const QSet<QString>& usedFiles);
@@ -113,7 +144,7 @@ private:
     void updateStatusBar();
     void updateWindowTitle();
 
-    QIcon floppyIcon(bool dirty) const;
+    QIcon floppyIcon(bool dirty, bool readOnly, bool pinned, const QColor& tabColor) const;
     void refreshToolbarIcons();
     QRegularExpression buildRegex(const FindQueryOptions& opts, QString* errorOut) const;
     bool searchInEditor(CodeEditor* editor, const FindQueryOptions& opts, bool backward, QString* statusOut);
@@ -124,6 +155,9 @@ private:
     QTabWidget* m_secondaryTabs = nullptr;
     QTabWidget* m_activePane = nullptr;
     QTimer* m_sessionTimer = nullptr;
+    QFileSystemWatcher* m_watcher = nullptr;
+    Updater* m_updater = nullptr;
+    bool m_promptingWatcher = false;
 
     QDockWidget* m_sidebarDock = nullptr;
     QTreeView* m_treeView = nullptr;
@@ -142,14 +176,25 @@ private:
     QPushButton* m_sbPos = nullptr;
     QPushButton* m_sbEol = nullptr;
     QPushButton* m_sbEncoding = nullptr;
-    QLabel* m_sbMode = nullptr;
+    QPushButton* m_sbMode = nullptr;
 
-    // Toggleable actions
+    // Menus & Actions
+    QMenu* m_fileMenu = nullptr;
+    QMenu* m_recentMenuSeparatorAnchor = nullptr;
+    QAction* m_recentInsertBefore = nullptr;
+    QList<QAction*> m_recentActions;
+    QAction* m_actReopenClosed = nullptr;
+    QAction* m_actOpenAllRecent = nullptr;
+    QAction* m_actClearRecent = nullptr;
+
     QAction* m_actNew = nullptr;
     QAction* m_actOpen = nullptr;
     QAction* m_actWorkspace = nullptr;
+    QAction* m_actReload = nullptr;
     QAction* m_actSave = nullptr;
     QAction* m_actSaveAll = nullptr;
+    QAction* m_actRename = nullptr;
+    QAction* m_actPrint = nullptr;
     QAction* m_actClose = nullptr;
     QAction* m_actUndo = nullptr;
     QAction* m_actRedo = nullptr;
@@ -166,10 +211,11 @@ private:
     QAction* m_actDarkMode = nullptr;
     QAction* m_actUseSpaces = nullptr;
     QAction* m_actRestoreSession = nullptr;
+    QAction* m_actAutoCheckUpdates = nullptr;
     QMenu* m_encodingMenu = nullptr;
     QMenu* m_languageMenu = nullptr;
 
-    // Settings
+    // Settings & History
     bool m_wordWrap = false;
     bool m_showWhitespace = false;
     bool m_showLineNumbers = true;
@@ -178,9 +224,12 @@ private:
     bool m_syncScroll = false;
     bool m_syncingScroll = false;
     bool m_restoreSession = true;
+    bool m_autoCheckUpdates = true;
     int m_tabSize = 4;
     int m_fontSize = 11;
     QString m_workspaceRoot;
+    QStringList m_recentFiles;
+    QStringList m_closedFiles;
 
     int m_newFileSeq = 1;
     bool m_isInitialWelcomeTab = false;

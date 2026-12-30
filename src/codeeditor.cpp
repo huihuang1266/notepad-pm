@@ -6,7 +6,9 @@
 #include <QPainter>
 #include <QRegularExpression>
 #include <QScrollBar>
+#include <QSet>
 #include <QTextBlock>
+#include <algorithm>
 #include <QTextCursor>
 #include <QTextOption>
 #include <QWheelEvent>
@@ -300,6 +302,12 @@ void CodeEditor::setWordWrapEnabled(bool wrap) {
 }
 
 void CodeEditor::keyPressEvent(QKeyEvent* event) {
+    if (event->key() == Qt::Key_Insert && event->modifiers() == Qt::NoModifier) {
+        QPlainTextEdit::keyPressEvent(event);
+        emit overwriteModeChanged(overwriteMode());
+        return;
+    }
+
     if (event->key() == Qt::Key_Tab && event->modifiers() == Qt::NoModifier && m_useSpaces) {
         insertPlainText(QString(m_tabWidth, QLatin1Char(' ')));
         return;
@@ -428,6 +436,68 @@ void CodeEditor::setDiffHighlightLines(const QSet<int>& lines, const QColor& lig
     m_diffLightColor = lightColor;
     m_diffDarkColor = darkColor;
     highlightCurrentLine();
+}
+
+void CodeEditor::sortLines(bool ascending) {
+    QTextCursor c = textCursor();
+    const bool hasSel = c.hasSelection();
+    int startBlock = 0;
+    int endBlock = document()->blockCount() - 1;
+    if (hasSel) {
+        startBlock = document()->findBlock(c.selectionStart()).blockNumber();
+        endBlock = document()->findBlock(c.selectionEnd()).blockNumber();
+    }
+    if (endBlock <= startBlock) return;
+
+    QStringList lines;
+    for (int i = startBlock; i <= endBlock; ++i) {
+        lines.append(document()->findBlockByNumber(i).text());
+    }
+    std::sort(lines.begin(), lines.end(), [ascending](const QString& a, const QString& b) {
+        const int cmp = QString::compare(a, b, Qt::CaseInsensitive);
+        return ascending ? (cmp < 0) : (cmp > 0);
+    });
+
+    const QTextBlock first = document()->findBlockByNumber(startBlock);
+    const QTextBlock last = document()->findBlockByNumber(endBlock);
+    c.beginEditBlock();
+    c.setPosition(first.position());
+    c.setPosition(last.position() + last.length() - 1, QTextCursor::KeepAnchor);
+    c.insertText(lines.join(QLatin1Char('\n')));
+    c.endEditBlock();
+    setTextCursor(c);
+}
+
+void CodeEditor::removeDuplicateLines() {
+    QTextCursor c = textCursor();
+    const bool hasSel = c.hasSelection();
+    int startBlock = 0;
+    int endBlock = document()->blockCount() - 1;
+    if (hasSel) {
+        startBlock = document()->findBlock(c.selectionStart()).blockNumber();
+        endBlock = document()->findBlock(c.selectionEnd()).blockNumber();
+    }
+    if (endBlock <= startBlock) return;
+
+    QSet<QString> seen;
+    QStringList unique;
+    for (int i = startBlock; i <= endBlock; ++i) {
+        const QString line = document()->findBlockByNumber(i).text();
+        if (!seen.contains(line)) {
+            seen.insert(line);
+            unique.append(line);
+        }
+    }
+    if (unique.size() == (endBlock - startBlock + 1)) return;
+
+    const QTextBlock first = document()->findBlockByNumber(startBlock);
+    const QTextBlock last = document()->findBlockByNumber(endBlock);
+    c.beginEditBlock();
+    c.setPosition(first.position());
+    c.setPosition(last.position() + last.length() - 1, QTextCursor::KeepAnchor);
+    c.insertText(unique.join(QLatin1Char('\n')));
+    c.endEditBlock();
+    setTextCursor(c);
 }
 
 void CodeEditor::clearDiffHighlights() {

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.21)
 
-project(notepad_pm VERSION 0.1.0 LANGUAGES CXX)
+project(notepad_pm VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,7 +10,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network PrintSupport)
 find_package(Qt6 QUIET COMPONENTS Core5Compat)
 
 set(APP_SOURCES
@@ -27,6 +27,8 @@ set(APP_SOURCES
     src/icons.cpp
     src/finddialog.hpp
     src/finddialog.cpp
+    src/updater.hpp
+    src/updater.cpp
     src/mainwindow.hpp
     src/mainwindow.cpp
     resources/app.qrc
@@ -54,7 +56,7 @@ set_target_properties(notepad_pm PROPERTIES
 )
 
 target_include_directories(notepad_pm PRIVATE src)
-target_link_libraries(notepad_pm PRIVATE Qt6::Widgets)
+target_link_libraries(notepad_pm PRIVATE Qt6::Widgets Qt6::Network Qt6::PrintSupport)
 
 if(Qt6Core5Compat_FOUND)
     target_link_libraries(notepad_pm PRIVATE Qt6::Core5Compat)
@@ -173,9 +175,9 @@ else()
     set(CPACK_DEBIAN_PACKAGE_NAME "notepad-pm")
     set(CPACK_DEBIAN_PACKAGE_MAINTAINER "notepad+-")
     if(Qt6Core5Compat_FOUND)
-        set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6widgets6 | libqt6widgets6t64, libqt6core5compat6")
+        set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6widgets6 | libqt6widgets6t64, libqt6network6 | libqt6network6t64, libqt6printsupport6 | libqt6printsupport6t64, libqt6core5compat6")
     else()
-        set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6widgets6 | libqt6widgets6t64")
+        set(CPACK_DEBIAN_PACKAGE_DEPENDS "libqt6widgets6 | libqt6widgets6t64, libqt6network6 | libqt6network6t64, libqt6printsupport6 | libqt6printsupport6t64")
     endif()
     set(CPACK_DEBIAN_PACKAGE_SECTION "editors")
 endif()

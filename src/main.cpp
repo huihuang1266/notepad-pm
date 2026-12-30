@@ -9,7 +9,7 @@ int main(int argc, char* argv[]) {
     app.setApplicationName(QStringLiteral("notepad+-"));
     app.setOrganizationName(QStringLiteral("notepad+-"));
     app.setApplicationDisplayName(QStringLiteral("notepad+-"));
-    app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setApplicationVersion(QStringLiteral("0.2.0"));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("notepad+-: Cross-platform native C++ text editor"));

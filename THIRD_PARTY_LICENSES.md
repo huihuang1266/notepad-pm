@@ -4,7 +4,7 @@
 The source code of **notepad+-** itself (including its generated application icon) is licensed under the **MIT License**. See [LICENSE](LICENSE).
 
 ## Qt 6 (Dynamic Linking — LGPLv3)
-This application dynamically links against **Qt 6** (`Qt6::Widgets` and optionally `Qt6::Core5Compat`).
+This application dynamically links against **Qt 6** (`Qt6::Widgets`, `Qt6::Network`, `Qt6::PrintSupport`, and optionally `Qt6::Core5Compat`).
 
 - **License**: GNU Lesser General Public License v3.0 (LGPLv3) / GPLv2+ / Commercial (used here under **LGPLv3**).
 - **Copyright**: Copyright (C) The Qt Company Ltd. and other contributors.

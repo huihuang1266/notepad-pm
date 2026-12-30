@@ -22,6 +22,8 @@ enum class ToolIcon {
     Whitespace,
     DarkMode,
     LightMode,
+    Print,
+    Rename,
 };
 
 /**
